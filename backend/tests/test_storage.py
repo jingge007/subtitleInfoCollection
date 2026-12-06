@@ -87,3 +87,36 @@ def test_run_paths_write_downloads_directly_in_task_output_dir(tmp_path):
 
     assert paths.download_dir == paths.output_dir
     assert paths.download_dir.parent == tmp_path
+
+
+def test_list_task_runs_page_filters_by_status_and_keyword(tmp_path):
+    storage = AppStorage(tmp_path / "app.sqlite3")
+    for year, status in ((2024, "completed"), (2024, "partial"), (2024, "aborted"), (2025, "completed")):
+        run_id = storage.create_task_run(year, 10)
+        storage.finish_task_run(run_id, status, {"note": "100% 完成"})
+
+    by_status, status_total = storage.list_task_runs_page(status="completed,partial,completed")
+    by_keyword, keyword_total = storage.list_task_runs_page(keyword="2024", status="aborted")
+    by_literal_percent, percent_total = storage.list_task_runs_page(keyword="100%")
+
+    assert status_total == 3
+    assert {row["status"] for row in by_status} == {"completed", "partial"}
+    assert keyword_total == 1
+    assert by_keyword[0]["status"] == "aborted"
+    assert percent_total == 4
+    assert len(by_literal_percent) == 4
+
+
+def test_storage_closes_connections_and_enables_wal(tmp_path):
+    database = tmp_path / "app.sqlite3"
+    storage = AppStorage(database)
+    storage.create_task_run(2024, 1)
+
+    connection = storage._connect()
+    try:
+        assert connection.execute("PRAGMA journal_mode").fetchone()[0].lower() == "wal"
+        assert connection.execute("PRAGMA busy_timeout").fetchone()[0] == 5000
+    finally:
+        connection.close()
+
+    assert database.exists()

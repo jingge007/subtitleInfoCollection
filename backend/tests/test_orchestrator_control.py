@@ -17,6 +17,7 @@ from subtitle_info_collection.orchestrator import (
     CollectionControl,
     SubtitleCollectionOrchestrator,
 )
+from subtitle_info_collection.storage import AppStorage
 
 
 def _movie(title: str = "Test Movie") -> MovieInfo:
@@ -276,3 +277,110 @@ async def test_collection_control_interruptible_sleep_stops_on_abort():
     await asyncio.wait_for(sleeper, timeout=1)
     elapsed = asyncio.get_running_loop().time() - t0
     assert elapsed < 1.0
+
+
+class EmptySearchProvider(ControllableProvider):
+    async def search(self, movie: MovieInfo, log=None) -> list[SubtitleCandidate]:
+        self.search_titles.append(movie.title)
+        return []
+
+
+@pytest.mark.asyncio
+async def test_partial_status_written_when_some_movies_fail(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    movies = [_movie("MovieA"), _movie("MovieB")]
+    provider = EmptySearchProvider()
+    _patch_orch(monkeypatch, movies, provider)
+    storage = AppStorage(tmp_path / "app.sqlite3")
+
+    orch = SubtitleCollectionOrchestrator(storage=storage)
+    result = await orch.run(_config(tmp_path, limit=2))
+
+    assert result["runStatus"] == "completed"
+    assert result["failedCount"] == 2
+    assert storage.list_task_runs()[0]["status"] == "partial"
+
+
+@pytest.mark.asyncio
+async def test_aborted_status_stays_aborted_even_with_failures(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    movies = [_movie("MovieA"), _movie("MovieB")]
+    control = CollectionControl()
+
+    class AbortingEmptyProvider(ControllableProvider):
+        async def search(self, movie: MovieInfo, log=None) -> list[SubtitleCandidate]:
+            self.search_titles.append(movie.title)
+            control.abort()
+            return []
+
+    provider = AbortingEmptyProvider()
+    _patch_orch(monkeypatch, movies, provider)
+    storage = AppStorage(tmp_path / "app.sqlite3")
+
+    orch = SubtitleCollectionOrchestrator(storage=storage, control=control)
+    result = await orch.run(_config(tmp_path, limit=2))
+
+    assert result["runStatus"] == "aborted"
+    assert storage.list_task_runs()[0]["status"] == "aborted"
+
+
+class FixedIdProvider(ControllableProvider):
+    def __init__(self, provider_id: str, movies: set[str], fail: bool = False) -> None:
+        super().__init__(provider_id)
+        self.movies = movies
+        self.fail = fail
+
+    async def search(self, movie: MovieInfo, log=None) -> list[SubtitleCandidate]:
+        self.search_titles.append(movie.title)
+        if movie.title not in self.movies:
+            return []
+        return [
+            SubtitleCandidate(
+                provider=self.id,
+                provider_subtitle_id="shared-id",
+                movie_id=movie.movie_id,
+                movie_title=movie.title,
+                movie_title_zh=movie.title,
+                subtitle_title=f"{self.id}-双语-srt",
+                language_type="简体/英语/双语",
+                subtitle_format="srt",
+                download_url=f"https://example.com/{self.id}/shared-id",
+                detail_url=f"https://example.com/{self.id}/shared-id",
+                description="简体 英文 双语",
+            )
+        ]
+
+    async def download(self, candidate: SubtitleCandidate, context: DownloadContext):
+        if self.fail:
+            raise RuntimeError("下载失败")
+        return [DownloadedPayload(file_name=f"{self.id}.srt", content=_srt_bytes())]
+
+
+@pytest.mark.asyncio
+async def test_download_success_requires_same_provider_and_subtitle_id(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    movies = [_movie("MovieA"), _movie("MovieB")]
+    first = FixedIdProvider("subdl", movies={"MovieA"})
+    second = FixedIdProvider("assrt", movies={"MovieB"}, fail=True)
+    _patch_orch(monkeypatch, movies, first)
+    monkeypatch.setattr(
+        "subtitle_info_collection.orchestrator.create_provider_registry",
+        lambda config: {first.id: first, second.id: second},
+    )
+    monkeypatch.setattr(
+        "subtitle_info_collection.orchestrator.select_providers",
+        lambda config, registry: [first, second],
+    )
+    config = _config(tmp_path, limit=2)
+    config.subtitle_providers = ["subdl", "assrt"]
+    config.provider_priority = ["subdl", "assrt"]
+
+    orch = SubtitleCollectionOrchestrator()
+    result = await orch.run(config)
+
+    assert result["downloadCount"] == 1
+    assert result["failedCount"] == 1
+    assert second.search_titles == ["MovieB"]

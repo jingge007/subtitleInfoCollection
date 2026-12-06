@@ -1,12 +1,21 @@
 from pathlib import Path
+import threading
+from datetime import datetime
+
+import pytest
+from dotenv import dotenv_values
 
 from subtitle_info_collection.config import (
+    DEFAULT_PROVIDER_PRIORITY,
     ENV_FIELD_META,
     AppSettings,
     bootstrap_env_file,
     evaluate_config,
+    parse_csv,
+    read_env_values,
     upsert_env_values,
 )
+from subtitle_info_collection.models import TaskConfig
 from subtitle_info_collection import config as config_module
 
 
@@ -158,13 +167,13 @@ def test_evaluate_config_reports_missing_tokens_and_provider_readiness(tmp_path)
     assert result.configured_provider_count == 1
     assert [provider.id for provider in result.providers] == [
         "subhd",
-        "opensubtitles",
         "assrt",
+        "opensubtitles",
         "subdl",
     ]
     assert result.providers[0].configured is True
-    assert result.providers[1].enabled is False
-    assert result.providers[2].configured is False
+    assert result.providers[1].configured is False
+    assert result.providers[2].enabled is False
     assert result.providers[3].configured is False
     assert any("TMDb" in warning for warning in result.warnings)
 
@@ -279,3 +288,144 @@ def test_app_settings_to_env_values_roundtrip_keys(tmp_path):
     assert set(ENV_KEYS).issubset(set(values))
     assert values["TMDB_TOKEN"] == "abc"
     assert values["SUBTITLE_MOVIE_CONCURRENCY"] == "3"
+
+
+def test_upsert_env_values_roundtrips_through_dotenv(tmp_path):
+    env = tmp_path / ".env"
+    env.write_text("TMDB_TOKEN=\n", encoding="utf-8")
+
+    upsert_env_values(
+        env,
+        {
+            "TMDB_TOKEN": "a #b",
+            "ASSRT_TOKEN": "it's",
+            "SUBTITLE_COLLECTION_DATA_DIR": r"D:\Program Files\subs",
+            "SUBTITLE_PROVIDER_PRIORITY": "  spaced  ",
+            "TODAYS_LINES_TOKEN": "plain-token",
+        },
+    )
+
+    parsed = dotenv_values(env, interpolate=False, encoding="utf-8")
+    assert parsed["TMDB_TOKEN"] == "a #b"
+    assert parsed["ASSRT_TOKEN"] == "it's"
+    assert parsed["SUBTITLE_COLLECTION_DATA_DIR"] == r"D:\Program Files\subs"
+    assert parsed["SUBTITLE_PROVIDER_PRIORITY"] == "  spaced  "
+    assert parsed["TODAYS_LINES_TOKEN"] == "plain-token"
+
+
+def test_upsert_env_values_rejects_interpolation_and_unsafe_backslash(tmp_path):
+    env = tmp_path / ".env"
+
+    with pytest.raises(ValueError, match="插值"):
+        upsert_env_values(env, {"TMDB_TOKEN": "${HOME}"})
+    with pytest.raises(ValueError, match="反斜杠结尾"):
+        upsert_env_values(env, {"TMDB_TOKEN": "abc\\"})
+
+
+def test_upsert_env_values_allows_path_roots_and_unc(tmp_path):
+    env = tmp_path / ".env"
+    env.write_text("", encoding="utf-8")
+
+    upsert_env_values(
+        env,
+        {
+            "SUBTITLE_COLLECTION_DATA_DIR": "D:\\",
+            "SUBTITLE_COLLECTION_PACKAGE_DIST_DIR": "\\\\server\\share\\",
+        },
+    )
+
+    parsed = dotenv_values(env, interpolate=False, encoding="utf-8")
+    assert parsed["SUBTITLE_COLLECTION_DATA_DIR"] == "D:\\"
+    assert parsed["SUBTITLE_COLLECTION_PACKAGE_DIST_DIR"] == "\\\\server\\share\\"
+
+
+def test_upsert_env_values_keeps_empty_path_empty(tmp_path):
+    env = tmp_path / ".env"
+    env.write_text("", encoding="utf-8")
+
+    upsert_env_values(env, {"SUBTITLE_COLLECTION_DATA_DIR": ""})
+
+    assert dotenv_values(env, interpolate=False, encoding="utf-8")[
+        "SUBTITLE_COLLECTION_DATA_DIR"
+    ] == ""
+
+
+def test_upsert_env_values_preserves_crlf(tmp_path):
+    env = tmp_path / ".env"
+    env.write_bytes(b"TMDB_TOKEN=old\r\nASSRT_TOKEN=x\r\n")
+
+    upsert_env_values(env, {"TMDB_TOKEN": "new"})
+
+    data = env.read_bytes()
+    assert b"\r\n" in data
+    assert b"\n" not in data.replace(b"\r\n", b"")
+    assert dotenv_values(env, interpolate=False, encoding="utf-8")["TMDB_TOKEN"] == "new"
+
+
+def test_upsert_env_values_serializes_concurrent_writes(tmp_path):
+    env = tmp_path / ".env"
+    env.write_text("", encoding="utf-8")
+    barrier = threading.Barrier(2)
+
+    def writer(key: str, prefix: str) -> None:
+        barrier.wait()
+        for index in range(20):
+            upsert_env_values(env, {key: f"{prefix}-{index}"})
+
+    threads = [
+        threading.Thread(target=writer, args=("TMDB_TOKEN", "a")),
+        threading.Thread(target=writer, args=("ASSRT_TOKEN", "b")),
+    ]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+
+    parsed = dotenv_values(env, interpolate=False, encoding="utf-8")
+    assert parsed["TMDB_TOKEN"] == "a-19"
+    assert parsed["ASSRT_TOKEN"] == "b-19"
+
+
+def test_read_env_values_matches_dotenv_decoding(tmp_path):
+    env = tmp_path / ".env"
+    env.write_text(
+        "TMDB_TOKEN='a #b'\nASSRT_TOKEN='it\\'s'\nSUBTITLE_PROVIDER_PRIORITY=  spaced  \n",
+        encoding="utf-8",
+    )
+
+    values = read_env_values(env)
+    parsed = dotenv_values(env, interpolate=False, encoding="utf-8")
+
+    assert values == {key: "" if value is None else str(value) for key, value in parsed.items()}
+
+
+def test_app_settings_keeps_interpolation_literal(tmp_path):
+    env = tmp_path / ".env"
+    env.write_text("TMDB_TOKEN='pa${HOME}'\n", encoding="utf-8")
+
+    assert AppSettings.from_env(env).tmdb_token == "pa${HOME}"
+
+
+def test_bootstrap_env_file_strips_bom_from_existing_env(tmp_path):
+    env = tmp_path / ".env"
+    env.write_bytes(b"\xef\xbb\xbfTMDB_TOKEN=abc\n")
+
+    result = bootstrap_env_file(tmp_path)
+
+    assert result.created is False
+    assert result.env_path == env
+    assert not env.read_bytes().startswith(b"\xef\xbb\xbf")
+    assert AppSettings.from_env(env).tmdb_token == "abc"
+
+
+def test_parse_csv_preserves_order_and_deduplicates():
+    assert parse_csv("subhd, SubHD ,assrt") == ["subhd", "assrt"]
+
+
+def test_task_config_defaults_align_with_provider_priority():
+    config = TaskConfig()
+
+    assert config.subtitle_providers == DEFAULT_PROVIDER_PRIORITY
+    assert config.provider_priority == DEFAULT_PROVIDER_PRIORITY
+    assert config.year == datetime.now().year
+    assert config.subdl_languages == "ZH"
