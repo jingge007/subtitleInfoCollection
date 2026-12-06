@@ -77,3 +77,31 @@ async def test_fetch_top_movies_merges_en_and_zh_discover_pages(monkeypatch: pyt
     assert request_languages.count("zh-CN") == 1
     assert all("/movie/" not in url for url in request_urls)
     assert all("/discover/movie" in url for url in request_urls)
+
+
+@pytest.mark.asyncio
+async def test_proxy_is_passed_to_every_async_client(monkeypatch: pytest.MonkeyPatch):
+    proxies: list[str | None] = []
+    transport = httpx.MockTransport(
+        lambda request: httpx.Response(200, json={"results": [], "total_results": 0})
+    )
+    original_async_client = httpx.AsyncClient
+
+    def client_factory(*args, **kwargs):
+        kwargs = dict(kwargs)
+        proxies.append(kwargs.pop("proxy", None))
+        kwargs["transport"] = transport
+        return original_async_client(*args, **kwargs)
+
+    monkeypatch.setattr(httpx, "AsyncClient", client_factory)
+    client = TmdbClient(
+        "token",
+        base_urls=["https://api.tmdb.org/3"],
+        proxy="http://127.0.0.1:7890",
+    )
+
+    await client.fetch_top_movies(year=2024, limit=20)
+    await client.search_movie("Example")
+    await client._request_json("/movie/1")
+
+    assert proxies == ["http://127.0.0.1:7890"] * 3

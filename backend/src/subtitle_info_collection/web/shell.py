@@ -151,12 +151,16 @@ def run_app(argv: list[str]) -> int:
         def on_closing() -> bool:
             if not api.app_has_active_tasks():
                 return True
-            return bool(
-                window.create_confirmation_dialog(
-                    "任务正在运行",
-                    "仍有采集、解析或自动化任务在运行，确定关闭并中止任务吗？",
-                )
-            )
+            if not window.create_confirmation_dialog(
+                "任务正在运行",
+                "仍有采集、解析或自动化任务在运行，确定关闭并中止任务吗？",
+            ):
+                return False
+            try:
+                api.shutdown_tasks()
+            except Exception:  # noqa: BLE001 - 关闭流程不能因清理失败中断
+                pass
+            return True
 
         window.events.closing += on_closing
         webview.start(

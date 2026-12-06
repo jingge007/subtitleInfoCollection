@@ -46,6 +46,8 @@ async function load() {
     values.value = { ...next }
     original.value = { ...next }
     activeGroup.value = groups.value[0]?.key ?? ''
+  } catch (error) {
+    ElMessage.error(error instanceof Error ? error.message : String(error))
   } finally {
     loading.value = false
   }
@@ -69,9 +71,13 @@ async function save() {
 }
 
 async function pickPath(field: ConfigField) {
-  const dir = await api.shellPickDirectory()
-  if (dir) {
-    values.value[field.key] = dir
+  try {
+    const dir = await api.shellPickDirectory()
+    if (dir) {
+      values.value[field.key] = dir
+    }
+  } catch (error) {
+    ElMessage.error(error instanceof Error ? error.message : String(error))
   }
 }
 
@@ -108,12 +114,13 @@ onMounted(load)
 
         <div class="app-grid g2">
           <div v-for="field in activeFields" :key="field.key" class="field">
-            <label>
+            <label :for="`cfg-${field.key}`">
               {{ field.label }}
               <span v-if="field.secret" class="app-tag info">密钥</span>
             </label>
             <el-switch
               v-if="field.widget === 'bool'"
+              :id="`cfg-${field.key}`"
               v-model="values[field.key]"
               active-value="true"
               inactive-value="false"
@@ -121,13 +128,25 @@ onMounted(load)
               inactive-text="关闭"
             />
             <div v-else-if="field.widget === 'path'" class="path-row">
-              <el-input v-model="values[field.key]" :placeholder="field.description" />
+              <el-input
+                :id="`cfg-${field.key}`"
+                v-model="values[field.key]"
+                :placeholder="field.description"
+              />
               <el-button @click="pickPath(field)">选择</el-button>
             </div>
             <el-input
               v-else
+              :id="`cfg-${field.key}`"
               v-model="values[field.key]"
-              :type="['int', 'float', 'optional_int'].includes(field.widget) ? 'number' : 'text'"
+              :type="
+                field.widget === 'secret'
+                  ? 'password'
+                  : ['int', 'float', 'optional_int'].includes(field.widget)
+                    ? 'number'
+                    : 'text'
+              "
+              :show-password="field.widget === 'secret'"
               :placeholder="field.description"
             />
             <div v-if="values[field.key]" class="hint">{{ fieldHint(field) }}</div>

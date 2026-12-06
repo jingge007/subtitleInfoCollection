@@ -325,19 +325,20 @@ class TaskConfig:
     subdl_api_key: str = ""
     subdl_base_url: str = "https://api.subdl.com/api/v1"
     subdl_download_base_url: str = "https://dl.subdl.com"
-    subdl_languages: str = "ZH,EN"
+    subdl_languages: str = "ZH"
     subdl_include_traditional: bool = False
     subhd_captcha_ocr_enabled: bool = True
     subhd_captcha_auto_submit_min_confidence: float = 0.85
+    subhd_captcha_ocr_max_attempts: int | None = None
     subhd_search_timeout: int = 120
     provider_search_timeout: int = 90
     subhd_download_timeout: int = 180
     provider_download_timeout: int = 60
-    year: int = 2026  # 年份
+    year: int = field(default_factory=lambda: datetime.now().year)  # 年份
     limit: int = 100  # 限制数量
     movie_source: str = "tmdb"  # 电影来源
     subtitle_providers: list[str] = field(  # 字幕源提供商列表
-        default_factory=lambda: ["subhd", "opensubtitles", "assrt", "subdl"]
+        default_factory=lambda: ["subhd", "assrt", "opensubtitles", "subdl"]
     )
     subtitle_min_bilingual_ratio: float = 0.70  # 下载字幕内容双语条目最低占比
     request_interval_ms: int = 8_000  # 请求间隔（毫秒）
@@ -355,7 +356,7 @@ class TaskConfig:
     # OpenSubtitles 用户代理，随应用版本自动更新
     opensubtitles_user_agent: str = f"subtitleInfoCollection v{__version__}"
     provider_priority: list[str] = field(  # 字幕源优先级
-        default_factory=lambda: ["subhd", "opensubtitles", "assrt", "subdl"]
+        default_factory=lambda: ["subhd", "assrt", "opensubtitles", "subdl"]
     )
     provider_disabled: list[str] = field(default_factory=list)  # 禁用的字幕源
     proxies: dict[str, str] = field(default_factory=dict)  # 代理设置
@@ -366,6 +367,7 @@ def failure_reason_cn(error_type: str, provider: str = "", raw: str = "") -> str
     mapping = {
         "NETWORK_UNREACHABLE": "网络不可达或请求超时，请稍后重试或检查代理/网络。",
         "RATE_LIMITED": "触发访问频率限制，请降低采集速度后重试。",
+        "WAF_BLOCKED": "被网站防护拦截，请稍后重试或更换网络/代理。",
         "NO_MATCH": "没有找到符合要求的简体中文 + 英文双语 ass/srt 字幕。",
         "PARSE_FAILED": "页面或接口结构异常，目标站点可能已经变化。",
         "DOWNLOAD_BLOCKED": "下载被阻止，可能需要登录、验证码或被站点拦截。",

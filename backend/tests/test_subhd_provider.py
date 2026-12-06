@@ -753,3 +753,44 @@ async def test_download_via_api_pass_false_svg_captcha_then_success():
     assert result is not None
     assert result[0].file_name.endswith(".zip")
     assert not result[0].file_name.endswith(".ass")
+
+
+@pytest.mark.asyncio
+async def test_handle_captcha_marks_auto_submitted_before_returning(monkeypatch):
+    from subtitle_info_collection.engines import captcha_solver
+    from subtitle_info_collection.engines.captcha_solver import CaptchaOcrResult
+
+    provider = SubhdProvider()
+    movie = MovieInfo(
+        movie_id="tmdb-1",
+        title="Example",
+        original_title="Example",
+        year=2024,
+    )
+    candidate = provider._make_candidate(
+        "ABC123",
+        "Example",
+        "示例",
+        movie,
+        "https://subhd.tv/a/ABC123",
+    )
+    context = DownloadContext(
+        captcha_ocr_enabled=True,
+        captcha_auto_submit_min_confidence=0.5,
+    )
+    monkeypatch.setattr(
+        captcha_solver,
+        "solve_captcha_data_uri",
+        lambda *args, **kwargs: CaptchaOcrResult("AB12", 0.9, "fake"),
+    )
+
+    code = await provider._handle_captcha(
+        None,
+        "https://subhd.tv",
+        candidate,
+        context,
+        {"msg": "<svg><text>AB12</text></svg>"},
+    )
+
+    assert code == "AB12"
+    assert provider._ocr_auto_submitted is True

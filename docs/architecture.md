@@ -62,7 +62,8 @@ backend/
 
 | 前端接口 | Python 方法 | 返回 |
 |---|---|---|
-| `app.info` | `app_info` | 版本、数据目录、配置路径、程序目录、运行形态 `runMode` |
+| `app.info` | `app_info` | 版本、数据目录、配置路径、程序目录、运行形态 `runMode`、最小字幕体积 `minValidSubtitleBytes` |
+| `app.status` | `app_status` | 采集 / 解析 / 自动化状态概览与 `active` |
 | `app.checkUpdate` | `app_check_update` | 更新状态 |
 | `app.updateState` | `app_update_state` | 当前更新状态快照 |
 | `app.downloadUpdate` | `app_download_update` | 无 |
@@ -70,6 +71,7 @@ backend/
 | `app.setAlwaysOnTop` | `app_set_always_on_top` | 是否成功启用窗口置顶 |
 | `config.list` | `config_list` | 分组配置（含 secret 标记） |
 | `config.save` | `config_save` | 无 |
+| `config.check` | `config_check` | 配置检查结果：`envPath`、`envExists`、`dataDir`、`dataDirExists`、`tmdbConfigured`、`requestIntervalMs`、`movieConcurrency`、`minBilingualRatio`、`providers`、`proxiesConfigured`、`warnings` |
 | `collector.start` | `collector_start` | `true` |
 | `collector.pause` / `resume` / `abort` | `collector_pause` / `collector_resume` / `collector_abort` | 无 |
 | `collector.state` | `collector_state` | 任务快照 + 增量日志 |
@@ -83,7 +85,10 @@ backend/
 | `history.list` / `history.reset` | `history_list` / `history_reset` | 历史分页/清空 |
 | `shell.pickDirectory` | `shell_pick_directory` | 目录或 `null` |
 | `shell.openPath` | `shell_open_path` | `true` |
+| `shell.openUrl` | `shell_open_url` | `true`（仅允许 `http` / `https`） |
 | `shell.deleteOutputs` | `shell_delete_outputs` | `true` |
+
+`config.check` 的 `providers` 按 `SUBTITLE_PROVIDER_PRIORITY` 顺序返回，每项含 `id`、`label`、`enabled`、`configured`、`detail`。未列入优先级的源不返回；列入 `SUBTITLE_PROVIDER_DISABLED` 的源仍返回但 `enabled=false`。优先级全部为未知 ID 时回退默认列表，并在 `warnings` 中说明。
 
 `TaskState` 字段：
 
@@ -91,6 +96,8 @@ backend/
 status current total currentItem stats error outputPaths
 logs nextLogCursor verification startedAt finishedAt
 ```
+
+`verification` 含 `verificationId`：每次弹出验证码递增，`reset()` 归零；前端据此重置输入框并避免关闭后自动重开。
 
 日志采用游标增量：前端保存 `nextLogCursor`，下一次请求把游标传回；后端只返回该游标之后的日志，环形缓冲最多 2000 条。
 
@@ -141,6 +148,14 @@ idle → checking → latest
 | 崩溃日志 | `%APPDATA%\subtitleInfoCollection\crash.log` | 同左 |
 
 更新只替换程序目录；`.env`、数据库、输出目录、WebView2 缓存都在用户目录，不受影响。
+
+### `.env` 读写
+
+所有写入统一走 `config.upsert_env_values`：模块级 `RLock`、保留原换行风格（CRLF/LF）、同目录临时文件 + `os.replace` 原子替换，失败清理临时文件。值在函数内部统一校验与转义：拒绝 `\r` / `\n`、`${`，非路径字段拒绝以 `\` 结尾；需要时按需加单引号并转义 `\` 与 `'`。路径字段以反斜杠结尾时改为未加引号写入（同时含引号类字符时改用正斜杠），避免 python-dotenv 引号解析歧义。读取复用 `dotenv_values(interpolate=False)` 的解码语义，运行时 `_load_dotenv` 同样关闭插值。`bootstrap_env_file` 的三个分支都会剥离 BOM 并原子回写无 BOM 文件。
+
+### 本地解压与 7-Zip
+
+RAR 解压依赖 7-Zip。首次需要时惰性准备，不在模块导入阶段联网。下载的 `7za.exe`、7-Zip 安装器，以及从安装器解压出的 `7z.exe` / `7z.dll` 都在执行前校验模块顶部的固定 SHA-256 常量；缓存文件同样重新校验，不匹配则删除重下。哈希常量记录在 `engines/archives.py` 顶部，更新上游版本时需同步更新下载地址与常量。打包内置、`assets/` 与系统已安装的 7-Zip 视为本地预置，不参与下载校验。
 
 ## 更新流程
 

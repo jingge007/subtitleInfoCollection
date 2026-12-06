@@ -5,13 +5,14 @@ import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import { api } from '@/api/bridge'
 import PageHeader from '@/components/PageHeader.vue'
 import { useAppStore } from '@/stores/app'
+import { openPath } from '@/utils/shell'
 
 const app = useAppStore()
 const downloading = ref(false)
 const actionError = ref('')
 let pollTimer = 0
 
-const currentVersion = computed(() => app.info?.version ?? '0.2.3')
+const currentVersion = computed(() => app.info?.version ?? '')
 const update = computed(() => app.update)
 
 // 按运行形态展示自更新能力，避免用户把不可更新的形态误当成故障
@@ -148,10 +149,16 @@ async function deleteOutputs() {
       </div>
 
       <div class="version-row">
-        <div class="version-badge">v{{ currentVersion }}</div>
+        <div class="version-badge">{{ currentVersion ? `v${currentVersion}` : '加载中…' }}</div>
         <div class="version-main">
           <div class="version-title">
-            {{ update?.available ? `发现 v${update.latestVersion}` : `当前 v${currentVersion}` }}
+            {{
+              update?.available
+                ? `发现 v${update.latestVersion}`
+                : currentVersion
+                  ? `当前 v${currentVersion}`
+                  : '版本加载中…'
+            }}
             <span class="app-tag" :class="update?.available ? 'info' : update?.status === 'error' ? 'fail' : 'ok'">
               {{ statusText }}
             </span>
@@ -231,8 +238,12 @@ async function deleteOutputs() {
           <span class="v">{{ runModeText }}</span>
         </div>
         <div class="path-actions">
-          <el-button size="small" @click="api.shellOpenPath(app.info?.dataDir ?? '')">打开数据目录</el-button>
-          <el-button size="small" @click="api.shellOpenPath(app.info?.programDir ?? '')">打开程序目录</el-button>
+          <el-button size="small" :disabled="!app.info" @click="openPath(app.info?.dataDir)">
+            打开数据目录
+          </el-button>
+          <el-button size="small" :disabled="!app.info" @click="openPath(app.info?.programDir)">
+            打开程序目录
+          </el-button>
         </div>
       </div>
     </div>

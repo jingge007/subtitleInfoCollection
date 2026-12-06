@@ -121,6 +121,8 @@ cd ..
 
 完整配置说明以 `.env.example` 为权威来源。
 
+采集页的字幕源列表与顺序来自 `SUBTITLE_PROVIDER_PRIORITY`：仅列出的源会显示，未配置凭证或列入 `SUBTITLE_PROVIDER_DISABLED` 的源不可勾选。页面上的拖动顺序作为本次运行的优先级。
+
 ## 测试
 
 ```powershell

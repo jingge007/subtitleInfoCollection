@@ -2,10 +2,18 @@ from __future__ import annotations
 
 import json
 import sqlite3
+from contextlib import closing
 from pathlib import Path
 from typing import Any
 
 from .models import MovieInfo, SubtitleCandidate, now_iso
+
+DB_STATUSES = {"completed", "partial", "failed", "aborted", "running"}
+
+
+# 转义 LIKE 通配符，避免用户关键字被当作模式
+def _escape_like(value: str) -> str:
+    return value.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
 
 
 class AppStorage:
@@ -17,10 +25,12 @@ class AppStorage:
     def _connect(self) -> sqlite3.Connection:
         connection = sqlite3.connect(self.database_path)
         connection.row_factory = sqlite3.Row
+        connection.execute("PRAGMA busy_timeout=5000")
         return connection
 
     def _init_schema(self) -> None:
-        with self._connect() as connection:
+        with closing(self._connect()) as connection:
+            connection.execute("PRAGMA journal_mode=WAL")
             connection.executescript(
                 """
                 create table if not exists task_runs (
@@ -64,7 +74,7 @@ class AppStorage:
             )
 
     def create_task_run(self, year: int, limit: int) -> int:
-        with self._connect() as connection:
+        with closing(self._connect()) as connection, connection:
             cursor = connection.execute(
                 """
                 insert into task_runs (started_at, year, limit_count, status)
@@ -75,7 +85,7 @@ class AppStorage:
             return int(cursor.lastrowid)
 
     def finish_task_run(self, run_id: int, status: str, result: dict[str, Any]) -> None:
-        with self._connect() as connection:
+        with closing(self._connect()) as connection, connection:
             connection.execute(
                 """
                 update task_runs
@@ -86,7 +96,7 @@ class AppStorage:
             )
 
     def list_task_runs(self, limit: int = 30) -> list[dict[str, Any]]:
-        with self._connect() as connection:
+        with closing(self._connect()) as connection, connection:
             rows = connection.execute(
                 """
                 select id, started_at, finished_at, year, limit_count, status, result_json
@@ -109,30 +119,44 @@ class AppStorage:
             result.append(item)
         return result
 
-    # 按关键字分页查询任务历史，搜索与总数都由 SQLite 完成
+    # 按关键字与状态分页查询任务历史，搜索与总数都由 SQLite 完成
     def list_task_runs_page(
         self,
         page: int = 1,
         page_size: int = 20,
         keyword: str = "",
+        status: str = "",
     ) -> tuple[list[dict[str, Any]], int]:
         page = max(1, int(page))
         page_size = min(max(1, int(page_size)), 200)
         offset = (page - 1) * page_size
         text = str(keyword or "").strip()
-        where_sql = ""
+        clauses: list[str] = []
         params: list[Any] = []
         if text:
-            pattern = f"%{text}%"
-            where_sql = """
-                where cast(year as text) like ?
-                   or lower(status) like lower(?)
-                   or lower(started_at) like lower(?)
-                   or lower(result_json) like lower(?)
-            """
+            pattern = f"%{_escape_like(text)}%"
+            clauses.append(
+                "("
+                "cast(year as text) like ? escape '\\' "
+                "or lower(status) like lower(?) escape '\\' "
+                "or lower(started_at) like lower(?) escape '\\' "
+                "or lower(result_json) like lower(?) escape '\\'"
+                ")"
+            )
             params.extend([pattern, pattern, pattern, pattern])
+        statuses = [
+            item.strip().lower()
+            for item in str(status or "").split(",")
+            if item.strip()
+        ]
+        statuses = [item for item in dict.fromkeys(statuses) if item in DB_STATUSES]
+        if statuses:
+            placeholders = ",".join("?" for _ in statuses)
+            clauses.append(f"lower(status) in ({placeholders})")
+            params.extend(statuses)
+        where_sql = f"where {' and '.join(clauses)}" if clauses else ""
 
-        with self._connect() as connection:
+        with closing(self._connect()) as connection, connection:
             total = int(
                 connection.execute(
                     f"select count(*) from task_runs {where_sql}",
@@ -200,18 +224,18 @@ class AppStorage:
         }
 
     def clear_task_runs(self) -> None:
-        with self._connect() as connection:
+        with closing(self._connect()) as connection, connection:
             connection.execute("delete from task_runs")
 
     def delete_task_runs_by_ids(self, ids: list[str]) -> None:
         if not ids:
             return
         placeholders = ",".join("?" for _ in ids)
-        with self._connect() as connection:
+        with closing(self._connect()) as connection, connection:
             connection.execute(f"delete from task_runs where id in ({placeholders})", ids)
 
     def save_movie(self, movie: MovieInfo) -> None:
-        with self._connect() as connection:
+        with closing(self._connect()) as connection, connection:
             connection.execute(
                 """
                 insert into movies (
@@ -247,7 +271,7 @@ class AppStorage:
             )
 
     def save_candidate(self, candidate: SubtitleCandidate) -> None:
-        with self._connect() as connection:
+        with closing(self._connect()) as connection, connection:
             connection.execute(
                 """
                 insert into subtitle_candidates (

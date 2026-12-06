@@ -1,14 +1,18 @@
 <script setup lang="ts">
-import { onMounted, ref } from 'vue'
+import { ElMessage } from 'element-plus'
+import { onMounted, ref, watch } from 'vue'
 import { useRoute } from 'vue-router'
 
 import { api, type HistoryItem } from '@/api/bridge'
 import PageHeader from '@/components/PageHeader.vue'
 import { formatDateTime, formatDuration } from '@/utils/datetime'
+import { openPath } from '@/utils/shell'
+import { statusTag } from '@/utils/taskStatus'
 
 const route = useRoute()
 const loading = ref(true)
 const keyword = ref(typeof route.query.keyword === 'string' ? route.query.keyword : '')
+const status = ref(typeof route.query.status === 'string' ? route.query.status : '')
 const page = ref(1)
 const pageSize = 20
 const items = ref<HistoryItem[]>([])
@@ -19,26 +23,14 @@ const current = ref<HistoryItem | null>(null)
 async function load() {
   loading.value = true
   try {
-    const data = await api.historyList(page.value, pageSize, keyword.value)
+    const data = await api.historyList(page.value, pageSize, keyword.value, status.value)
     items.value = data.items
     total.value = data.total
+  } catch (error) {
+    ElMessage.error(error instanceof Error ? error.message : String(error))
   } finally {
     loading.value = false
   }
-}
-
-// 任务状态标签，未知状态统一按信息色展示
-const STATUS_TAGS: Record<string, { cls: string; text: string }> = {
-  success: { cls: 'ok', text: '成功' },
-  completed: { cls: 'ok', text: '成功' },
-  partial: { cls: 'fail', text: '部分失败' },
-  running: { cls: 'run', text: '运行中' },
-  failed: { cls: 'fail', text: '失败' },
-  error: { cls: 'fail', text: '失败' },
-}
-
-function statusTag(status: string) {
-  return STATUS_TAGS[status] ?? { cls: 'info', text: status || '未知' }
 }
 
 function successCount(item: HistoryItem) {
@@ -50,10 +42,36 @@ async function search() {
   await load()
 }
 
+async function previousPage() {
+  if (page.value <= 1) {
+    return
+  }
+  page.value -= 1
+  await load()
+}
+
+async function nextPage() {
+  if (page.value * pageSize >= total.value) {
+    return
+  }
+  page.value += 1
+  await load()
+}
+
 function openDetail(item: HistoryItem) {
   current.value = item
   drawer.value = true
 }
+
+watch(
+  () => route.query,
+  () => {
+    keyword.value = typeof route.query.keyword === 'string' ? route.query.keyword : ''
+    status.value = typeof route.query.status === 'string' ? route.query.status : ''
+    page.value = 1
+    void load()
+  },
+)
 
 onMounted(load)
 </script>
@@ -120,9 +138,9 @@ onMounted(load)
       </el-table>
 
       <div class="pager">
-        <el-button size="small" :disabled="page <= 1" @click="page -= 1; load()">上一页</el-button>
+        <el-button size="small" :disabled="page <= 1" @click="previousPage">上一页</el-button>
         <span class="muted">第 {{ page }} 页 · 共 {{ total }} 条</span>
-        <el-button size="small" :disabled="page * pageSize >= total" @click="page += 1; load()">下一页</el-button>
+        <el-button size="small" :disabled="page * pageSize >= total" @click="nextPage">下一页</el-button>
       </div>
     </div>
 
@@ -154,7 +172,7 @@ onMounted(load)
           size="small"
           style="margin-top: 12px"
           :disabled="!current.downloadDir"
-          @click="api.shellOpenPath(current.downloadDir)"
+          @click="openPath(current.downloadDir)"
         >
           打开输出目录
         </el-button>

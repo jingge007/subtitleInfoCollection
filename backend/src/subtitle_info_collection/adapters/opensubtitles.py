@@ -212,7 +212,11 @@ class OpenSubtitlesProvider:
             proxy=self.proxy,
         ) as client:
             await self._ensure_login(client)
-            file_id = candidate.raw.get("attributes", {}).get("files", [{}])[0].get("file_id")
+            attributes = candidate.raw.get("attributes") if isinstance(candidate.raw, dict) else {}
+            files = attributes.get("files") if isinstance(attributes, dict) else []
+            file_id = None
+            if isinstance(files, list) and files and isinstance(files[0], dict):
+                file_id = files[0].get("file_id")
             if not file_id:
                 file_id = candidate.provider_subtitle_id
             response = await client.post(
@@ -220,6 +224,14 @@ class OpenSubtitlesProvider:
                 headers=self._headers(auth=True),
                 json={"file_id": file_id},
             )
+            if response.status_code in {401, 403}:
+                self._token = ""
+                await self._ensure_login(client)
+                response = await client.post(
+                    f"{self.base_url}/download",
+                    headers=self._headers(auth=True),
+                    json={"file_id": file_id},
+                )
             self._raise_for_status(response, "download")
             payload = response.json()
             link = payload.get("link") or payload.get("url")

@@ -42,7 +42,7 @@ async def test_parse_local_subtitle_file_strips_tmdb_prefix(tmp_path, monkeypatc
     path = tmp_path / "Example.Movie.2026.srt"
     path.write_text(make_srt_text(2500), encoding="utf-8")
 
-    async def fake_match_movie(path_arg, tmdb_token=""):
+    async def fake_match_movie(path_arg, tmdb_token="", proxy=None):
         return MovieInfo(movie_id="tmdb-533514", tmdb_id=533514, title="Example Movie"), "Example"
 
     monkeypatch.setattr(local_parser, "_match_movie", fake_match_movie)
@@ -58,16 +58,51 @@ async def test_parse_local_subtitle_file_strips_tmdb_prefix(tmp_path, monkeypatc
     assert payload["subtitlesData"][0]["subtitlesId"].startswith("533514-")
 
 
-async def test_parse_local_subtitle_file_rejects_under_100kb(tmp_path):
+async def test_parse_local_subtitle_file_rejects_under_10kb(tmp_path):
     path = tmp_path / "Example.Movie.2026.简英双语.srt"
     path.write_text(make_srt_text(1), encoding="utf-8")
 
     try:
         await parse_local_subtitle_file(path)
     except ValueError as exc:
-        assert "小于 100KB" in str(exc)
+        assert "小于 10KB" in str(exc)
     else:
         raise AssertionError("Expected small subtitle file to be rejected")
+
+
+async def test_match_movie_passes_proxy_to_tmdb_client(tmp_path, monkeypatch):
+    captured: dict[str, object] = {}
+
+    class FakeClient:
+        def __init__(self, token, proxy=None):
+            captured["token"] = token
+            captured["proxy"] = proxy
+
+        async def search_movie(self, keyword):
+            return None
+
+    monkeypatch.setattr(local_parser, "TmdbClient", FakeClient)
+    path = tmp_path / "Example.Movie.2026.srt"
+
+    await local_parser._match_movie(path, "token", proxy="http://127.0.0.1:7890")
+
+    assert captured == {"token": "token", "proxy": "http://127.0.0.1:7890"}
+
+
+async def test_parse_local_subtitle_file_forwards_proxy(tmp_path, monkeypatch):
+    path = tmp_path / "Example.Movie.2026.srt"
+    path.write_text(make_srt_text(2500), encoding="utf-8")
+    captured: dict[str, object] = {}
+
+    async def fake_match_movie(path_arg, tmdb_token="", proxy=None):
+        captured["proxy"] = proxy
+        return MovieInfo(movie_id="tmdb-1", tmdb_id=1, title="Example"), "Example"
+
+    monkeypatch.setattr(local_parser, "_match_movie", fake_match_movie)
+
+    await local_parser.parse_local_subtitle_file(path, "token", proxy="http://127.0.0.1:7890")
+
+    assert captured["proxy"] == "http://127.0.0.1:7890"
 
 
 def test_write_subtitle_export_files_defaults_to_unicloud_jsonl(tmp_path):

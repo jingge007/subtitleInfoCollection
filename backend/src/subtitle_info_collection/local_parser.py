@@ -358,10 +358,14 @@ def _normalize_local_movie_id(movie: MovieInfo) -> MovieInfo:
     return movie
 
 
-async def _match_movie(path: Path, tmdb_token: str = "") -> tuple[MovieInfo, str]:
+async def _match_movie(
+    path: Path,
+    tmdb_token: str = "",
+    proxy: str | None = None,
+) -> tuple[MovieInfo, str]:
     if not tmdb_token:
         return _fallback_movie(path), ""
-    client = TmdbClient(tmdb_token)
+    client = TmdbClient(tmdb_token, proxy=proxy)
     latest_keyword = ""
     for keyword in build_movie_search_keywords(path.name):
         latest_keyword = keyword
@@ -374,7 +378,11 @@ async def _match_movie(path: Path, tmdb_token: str = "") -> tuple[MovieInfo, str
     return _fallback_movie(path), latest_keyword
 
 
-async def parse_local_subtitle_file(path: Path, tmdb_token: str = "") -> ParsedSubtitleFile:
+async def parse_local_subtitle_file(
+    path: Path,
+    tmdb_token: str = "",
+    proxy: str | None = None,
+) -> ParsedSubtitleFile:
     suffix = path.suffix.lower().lstrip(".")
     if suffix not in {"srt", "ass"}:
         raise ValueError("仅支持 .srt 和 .ass 字幕文件")
@@ -386,7 +394,7 @@ async def parse_local_subtitle_file(path: Path, tmdb_token: str = "") -> ParsedS
 
     if len(file_bytes) < MIN_VALID_SUBTITLE_BYTES:
         raise ValueError(
-            f"字幕文件小于 100KB，判定为无效电影字幕（当前 {len(file_bytes) / 1024:.1f} KB）"
+            f"字幕文件小于 10KB，判定为无效电影字幕（当前 {len(file_bytes) / 1024:.1f} KB）"
         )
 
     try:
@@ -402,7 +410,7 @@ async def parse_local_subtitle_file(path: Path, tmdb_token: str = "") -> ParsedS
     if not is_valid:
         raise ValueError(f"字幕校验失败：{validation_msg}")
 
-    movie, keyword = await _match_movie(path, tmdb_token)
+    movie, keyword = await _match_movie(path, tmdb_token, proxy=proxy)
     movie = _normalize_local_movie_id(movie)
     parsed = parse_subtitle_text(decoded.content, suffix, movie.movie_id)
     original_count = len(parsed)

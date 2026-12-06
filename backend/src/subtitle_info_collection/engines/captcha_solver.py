@@ -64,7 +64,8 @@ class CaptchaOcrResult:
 class _OcrAttempt:
     text: str
     confidence: float
-    config_desc: str
+    config_desc: str = ""
+    message: str = ""
 
 
 def clean_captcha_text(value: str = "") -> str:
@@ -339,7 +340,11 @@ def _infer_whitelist_from_attempts(attempts: list[_OcrAttempt]) -> list[dict]:
     return configs
 
 
-def _solve_image_ocr(data: bytes, subhd_mode: bool = False) -> CaptchaOcrResult:
+def _solve_image_ocr(
+    data: bytes,
+    subhd_mode: bool = False,
+    max_attempts: int | None = None,
+) -> CaptchaOcrResult:
     try:
         from PIL import Image
     except ImportError:
@@ -352,6 +357,10 @@ def _solve_image_ocr(data: bytes, subhd_mode: bool = False) -> CaptchaOcrResult:
 
     all_attempts: list[_OcrAttempt] = []
 
+    # 达到配置的最大尝试次数后停止继续枚举预处理组合
+    def _limit_reached() -> bool:
+        return max_attempts is not None and len(all_attempts) >= max_attempts
+
     # SubHD 专用预处理管线：先走专用预处理
     if subhd_mode:
         try:
@@ -359,32 +368,48 @@ def _solve_image_ocr(data: bytes, subhd_mode: bool = False) -> CaptchaOcrResult:
         except Exception:
             dediag = base_image
         for prep_config in _SUBHD_PREPROCESS_CONFIGS:
+            if _limit_reached():
+                break
             try:
                 processed = _apply_preprocessing(dediag, prep_config)
             except Exception:
                 continue
             for psm_mode in _PSM_MODES:
+                if _limit_reached():
+                    break
                 for wl_config in _WHITELIST_CONFIGS[:2]:
+                    if _limit_reached():
+                        break
                     attempt = _run_tesseract_ocr(processed, psm_mode["psm"], wl_config["whitelist"])
                     if attempt:
                         all_attempts.append(attempt)
+            if _limit_reached():
+                break
             char_attempt = _run_tesseract_single_char(processed, ALPHANUMERIC_WHITELIST)
             if char_attempt:
                 all_attempts.append(char_attempt)
 
     # 通用预处理管线
     for prep_config in _PREPROCESS_CONFIGS:
+        if _limit_reached():
+            break
         try:
             processed = _apply_preprocessing(base_image, prep_config)
         except Exception:
             continue
 
         for psm_mode in _PSM_MODES:
+            if _limit_reached():
+                break
             for wl_config in _WHITELIST_CONFIGS[:2]:
+                if _limit_reached():
+                    break
                 attempt = _run_tesseract_ocr(processed, psm_mode["psm"], wl_config["whitelist"])
                 if attempt:
                     all_attempts.append(attempt)
 
+        if _limit_reached():
+            break
         char_attempt = _run_tesseract_single_char(processed, ALPHANUMERIC_WHITELIST)
         if char_attempt:
             all_attempts.append(char_attempt)
@@ -393,12 +418,20 @@ def _solve_image_ocr(data: bytes, subhd_mode: bool = False) -> CaptchaOcrResult:
         return CaptchaOcrResult(message="OCR returned no captcha text")
 
     inferred_wl_configs = _infer_whitelist_from_attempts(all_attempts)
-    if inferred_wl_configs and inferred_wl_configs[0]["whitelist"] != ALPHANUMERIC_WHITELIST:
+    if (
+        inferred_wl_configs
+        and inferred_wl_configs[0]["whitelist"] != ALPHANUMERIC_WHITELIST
+        and not _limit_reached()
+    ):
         best_prep = _PREPROCESS_CONFIGS[0]
         try:
             processed = _apply_preprocessing(base_image, best_prep)
             for wl_config in inferred_wl_configs:
+                if _limit_reached():
+                    break
                 for psm_mode in _PSM_MODES:
+                    if _limit_reached():
+                        break
                     attempt = _run_tesseract_ocr(processed, psm_mode["psm"], wl_config["whitelist"])
                     if attempt:
                         all_attempts.append(attempt)
@@ -416,7 +449,11 @@ def _solve_image_ocr(data: bytes, subhd_mode: bool = False) -> CaptchaOcrResult:
     )
 
 
-def _solve_svg_text(data: bytes, subhd_mode: bool = False) -> CaptchaOcrResult:
+def _solve_svg_text(
+    data: bytes,
+    subhd_mode: bool = False,
+    max_attempts: int | None = None,
+) -> CaptchaOcrResult:
     try:
         svg_text = data.decode("utf-8", errors="ignore")
     except Exception:
@@ -430,7 +467,7 @@ def _solve_svg_text(data: bytes, subhd_mode: bool = False) -> CaptchaOcrResult:
     if result:
         return result
 
-    result = _solve_svg_via_rendering(data, subhd_mode=subhd_mode)
+    result = _solve_svg_via_rendering(data, subhd_mode=subhd_mode, max_attempts=max_attempts)
     if result:
         return result
 
@@ -499,7 +536,11 @@ def _parse_svg_with_regex(svg_text: str) -> CaptchaOcrResult | None:
     return None
 
 
-def _solve_svg_via_rendering(data: bytes, subhd_mode: bool = False) -> CaptchaOcrResult | None:
+def _solve_svg_via_rendering(
+    data: bytes,
+    subhd_mode: bool = False,
+    max_attempts: int | None = None,
+) -> CaptchaOcrResult | None:
     try:
         import cairosvg
     except ImportError:
@@ -518,7 +559,9 @@ def _solve_svg_via_rendering(data: bytes, subhd_mode: bool = False) -> CaptchaOc
             png_data = BytesIO()
             renderPM.drawToFile(drawing, png_data, "PNG")
             png_data.seek(0)
-            return _solve_image_ocr(png_data.read(), subhd_mode=subhd_mode)
+            return _solve_image_ocr(
+                png_data.read(), subhd_mode=subhd_mode, max_attempts=max_attempts
+            )
         except Exception:
             return None
 
@@ -526,19 +569,25 @@ def _solve_svg_via_rendering(data: bytes, subhd_mode: bool = False) -> CaptchaOc
         # 高分辨率渲染 SVG
         png_data = cairosvg.svg2png(bytestring=data, scale=3.0)
         if png_data:
-            return _solve_image_ocr(png_data, subhd_mode=subhd_mode)
+            return _solve_image_ocr(
+                png_data, subhd_mode=subhd_mode, max_attempts=max_attempts
+            )
     except Exception:
         pass
 
     return None
 
 
-def solve_captcha_data_uri(data_uri: str, subhd_mode: bool = False) -> CaptchaOcrResult:
+def solve_captcha_data_uri(
+    data_uri: str,
+    subhd_mode: bool = False,
+    max_attempts: int | None = None,
+) -> CaptchaOcrResult:
     mime_type, data = _decode_data_uri(data_uri)
     if not data:
         return CaptchaOcrResult(message="captcha image is unavailable")
 
     if "svg" in mime_type:
-        return _solve_svg_text(data, subhd_mode=subhd_mode)
+        return _solve_svg_text(data, subhd_mode=subhd_mode, max_attempts=max_attempts)
 
-    return _solve_image_ocr(data, subhd_mode=subhd_mode)
+    return _solve_image_ocr(data, subhd_mode=subhd_mode, max_attempts=max_attempts)

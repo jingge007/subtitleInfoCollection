@@ -1,6 +1,8 @@
 import { mockCall } from './mock'
 
 const REQUEST_TIMEOUT_MS = 60_000
+const DIALOG_TIMEOUT_MS = 10 * 60_000
+const INSPECT_TIMEOUT_MS = 120_000
 const UPDATE_DOWNLOAD_TIMEOUT_MS = 30 * 60_000
 const BRIDGE_READY_TIMEOUT_MS = 15_000
 
@@ -14,7 +16,7 @@ export function hasBridge(): boolean {
 // WebView2 宿主在 pywebview 注入 js_api 之前就已存在，用于区分浏览器预览
 function isWebViewHost(): boolean {
   const chromeHost = (window as unknown as { chrome?: { webview?: unknown } }).chrome
-  return Boolean(chromeHost?.webview) || /\bEdg\//.test(navigator.userAgent)
+  return Boolean(chromeHost?.webview)
 }
 
 let bridgeReady: Promise<void> | null = null
@@ -121,7 +123,9 @@ export const api = {
   appStatus: () => callApi<AppStatus>('app.status'),
   configList: () => callApi<ConfigGroup[]>('config.list'),
   configSave: (values: Record<string, string>) => callApi<void>('config.save', values),
-  collectorStart: (options: Record<string, unknown>) => callApi<boolean>('collector.start', options),
+  configCheck: () => callApi<ConfigCheckResult>('config.check'),
+  collectorStart: (options: CollectorStartOptions) =>
+    callApi<boolean>('collector.start', options),
   collectorPause: () => callApi<void>('collector.pause'),
   collectorResume: () => callApi<void>('collector.resume'),
   collectorAbort: () => callApi<void>('collector.abort'),
@@ -129,24 +133,27 @@ export const api = {
   collectorSubmitVerification: (code: string) =>
     callApi<boolean>('collector.submitVerification', code),
   collectorRefreshCaptcha: () => callApi<boolean>('collector.refreshCaptcha'),
-  parserPickFiles: () => callApi<string[]>('parser.pickFiles'),
+  parserPickFiles: () => callApiWithTimeout<string[]>('parser.pickFiles', DIALOG_TIMEOUT_MS),
   parserInspectFiles: (paths: string[]) =>
-    callApi<ParserFile[]>('parser.inspectFiles', paths),
-  parserStart: (options: Record<string, unknown>) => callApi<boolean>('parser.start', options),
+    callApiWithTimeout<ParserFile[]>('parser.inspectFiles', INSPECT_TIMEOUT_MS, paths),
+  parserStart: (options: ParserStartOptions) => callApi<boolean>('parser.start', options),
   parserState: (logCursor = 0) => callApi<TaskState>('parser.state', logCursor),
   parserAbort: () => callApi<void>('parser.abort'),
-  automationStartTodays: (options: Record<string, unknown>) =>
+  automationStartTodays: (options: AutomationStartOptions) =>
     callApi<boolean>('automation.startTodays', options),
-  automationStartClassic: (options: Record<string, unknown>) =>
+  automationStartClassic: (options: AutomationStartOptions) =>
     callApi<boolean>('automation.startClassic', options),
   automationState: (logCursor = 0) => callApi<TaskState>('automation.state', logCursor),
   automationAbort: () => callApi<void>('automation.abort'),
-  historyList: (page = 1, pageSize = 20, keyword = '') =>
-    callApi<HistoryPage>('history.list', page, pageSize, keyword),
+  historyList: (page = 1, pageSize = 20, keyword = '', status = '') =>
+    callApi<HistoryPage>('history.list', page, pageSize, keyword, status),
   historyReset: () => callApi<void>('history.reset'),
   shellOpenPath: (path: string) => callApi<boolean>('shell.openPath', path),
-  shellPickDirectory: () => callApi<string | null>('shell.pickDirectory'),
-  shellDeleteOutputs: () => callApi<boolean>('shell.deleteOutputs'),
+  shellOpenUrl: (url: string) => callApi<boolean>('shell.openUrl', url),
+  shellPickDirectory: () =>
+    callApiWithTimeout<string | null>('shell.pickDirectory', DIALOG_TIMEOUT_MS),
+  shellDeleteOutputs: () =>
+    callApiWithTimeout<boolean>('shell.deleteOutputs', INSPECT_TIMEOUT_MS),
 }
 
 export interface AppInfo {
@@ -157,6 +164,7 @@ export interface AppInfo {
   platform: string
   frozen: boolean
   runMode: RunMode
+  minValidSubtitleBytes: number
 }
 
 // 运行形态：源码开发版 / Velopack 安装版 / Velopack 便携解压版 / 原始 onedir 产物
@@ -206,6 +214,49 @@ export interface ConfigGroup {
   fields: ConfigField[]
 }
 
+export interface ProviderCheck {
+  id: string
+  label: string
+  enabled: boolean
+  configured: boolean
+  detail: string
+}
+
+export interface ConfigCheckResult {
+  envPath: string
+  envExists: boolean
+  dataDir: string
+  dataDirExists: boolean
+  tmdbConfigured: boolean
+  requestIntervalMs: number
+  movieConcurrency: number
+  minBilingualRatio: number
+  providers: ProviderCheck[]
+  proxiesConfigured: boolean
+  warnings: string[]
+}
+
+export interface CollectorStartOptions {
+  year?: number
+  limit?: number
+  concurrency?: number
+  requestIntervalMs?: number
+  minBilingualRatio?: number
+  providers?: string[]
+}
+
+export interface ParserStartOptions {
+  files: string[]
+  outputDir?: string
+  format?: string
+}
+
+export interface AutomationStartOptions {
+  format?: string
+  maxPages?: string | number
+  concurrency?: string | number
+}
+
 export interface VerificationRequest {
   provider: string
   providerSubtitleId: string
@@ -216,6 +267,7 @@ export interface VerificationRequest {
   suggestedCode: string
   suggestedConfidence: number
   ocrMessage: string
+  verificationId: number
 }
 
 export interface TaskState {

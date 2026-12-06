@@ -34,7 +34,6 @@ export const useAppStore = defineStore('app', () => {
     if (width < 1100) {
       autoApplied.value = true
       collapsed.value = true
-      persistCollapsed()
     }
   }
 
@@ -74,9 +73,12 @@ export const useAppStore = defineStore('app', () => {
 
   // 恢复窗口置顶状态
   async function applyAlwaysOnTop() {
-    const applied = await api.setAlwaysOnTop(alwaysOnTop.value)
+    const requested = alwaysOnTop.value
+    const applied = await api.setAlwaysOnTop(requested)
     alwaysOnTop.value = Boolean(applied)
-    localStorage.setItem(ALWAYS_ON_TOP_KEY, alwaysOnTop.value ? '1' : '0')
+    if (alwaysOnTop.value === requested) {
+      localStorage.setItem(ALWAYS_ON_TOP_KEY, alwaysOnTop.value ? '1' : '0')
+    }
     return alwaysOnTop.value
   }
 

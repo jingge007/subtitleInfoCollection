@@ -1,12 +1,18 @@
 from __future__ import annotations
 
+import ast
+import hashlib
+import sys
+import types
 import zipfile
 from io import BytesIO
+from pathlib import Path
 
 import pytest
 
+from subtitle_info_collection.engines import archives
 from subtitle_info_collection.engines.archives import save_downloaded_payloads
-from subtitle_info_collection.errors import CollectorError
+from subtitle_info_collection.errors import CollectorError, ErrorType
 from subtitle_info_collection.models import DownloadedPayload, SubtitleCandidate
 
 
@@ -110,3 +116,55 @@ def test_save_downloaded_payloads_skips_invalid_archive_file_and_saves_valid_one
 
     assert len(saved_paths) == 1
     assert saved_paths[0].exists()
+
+
+def test_importing_archives_does_not_prepare_sevenzip():
+    tree = ast.parse(Path(archives.__file__).read_text(encoding="utf-8"))
+
+    top_level_calls = [
+        node.value.func.id
+        for node in tree.body
+        if isinstance(node, ast.Expr)
+        and isinstance(node.value, ast.Call)
+        and isinstance(node.value.func, ast.Name)
+    ]
+
+    assert "_ensure_sevenzip_available" not in top_level_calls
+
+
+def test_rar_extraction_prepares_sevenzip_lazily(monkeypatch):
+    called: list[bool] = []
+
+    def fake_prepare() -> None:
+        called.append(True)
+        raise CollectorError("准备失败", ErrorType.DOWNLOAD_FAILED)
+
+    fake_rarfile = types.ModuleType("rarfile")
+    fake_rarfile.RarFile = object
+    fake_rarfile.RarCannotExec = type("RarCannotExec", (Exception,), {})
+    fake_rarfile.BadRarFile = type("BadRarFile", (Exception,), {})
+    monkeypatch.setitem(sys.modules, "rarfile", fake_rarfile)
+    monkeypatch.setattr(archives, "_prepare_sevenzip", fake_prepare)
+
+    payload = DownloadedPayload(file_name="subtitle.rar", content=b"Rar!\x1a\x07\x00dummy")
+
+    with pytest.raises(CollectorError, match="准备失败"):
+        archives._extract_external_archive(payload, make_candidate())
+
+    assert called == [True]
+
+
+def test_verify_file_requires_matching_hash(tmp_path):
+    path = tmp_path / "7za.exe"
+    path.write_bytes(b"binary")
+    digest = hashlib.sha256(b"binary").hexdigest()
+
+    assert archives._verify_file(path, digest) is True
+    assert archives._verify_file(path, "0" * 64) is False
+    assert archives._verify_file(tmp_path / "missing.exe", digest) is False
+
+
+def test_safe_filename_handles_windows_reserved_names_and_trailing_dots():
+    assert archives.safe_filename("CON.txt") == "_CON.txt"
+    assert archives.safe_filename("movie.srt... ") == "movie.srt"
+    assert archives.safe_filename("   ") == "subtitle"

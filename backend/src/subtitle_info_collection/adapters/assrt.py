@@ -1642,9 +1642,11 @@ class AssrtProvider:
                 else:
                     with tempfile.NamedTemporaryFile(delete=False) as handle:
                         temp_name = handle.name
-                    await download.save_as(temp_name)
-                    content = Path(temp_name).read_bytes()
-                    Path(temp_name).unlink(missing_ok=True)
+                    try:
+                        await download.save_as(temp_name)
+                        content = Path(temp_name).read_bytes()
+                    finally:
+                        Path(temp_name).unlink(missing_ok=True)
                 if not content:
                     continue
                 host = urlparse(page_url).netloc or self._host_of(self.site_base_url)

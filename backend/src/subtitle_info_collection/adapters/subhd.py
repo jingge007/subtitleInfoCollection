@@ -180,6 +180,13 @@ class SubhdProvider:
                     await self._browser.close()
                 except Exception:
                     pass
+                self._browser = None
+            if self._playwright_instance:
+                try:
+                    await self._playwright_instance.stop()
+                except Exception:
+                    pass
+                self._playwright_instance = None
             from playwright.async_api import async_playwright
             logger.info("SubHD Playwright 冷启动浏览器")
             self._playwright_instance = await async_playwright().start()
@@ -1609,7 +1616,12 @@ class SubhdProvider:
             logger.info("SubHD 验证码 OCR 识别开始")
             try:
                 from ..engines.captcha_solver import solve_captcha_data_uri
-                ocr_result = solve_captcha_data_uri(image_data_uri, subhd_mode=True)
+                ocr_result = await asyncio.to_thread(
+                    solve_captcha_data_uri,
+                    image_data_uri,
+                    subhd_mode=True,
+                    max_attempts=context.captcha_ocr_max_attempts,
+                )
                 if ocr_result and ocr_result.text:
                     suggested_code = ocr_result.text
                     suggested_confidence = ocr_result.confidence or 0.0
@@ -1630,6 +1642,7 @@ class SubhdProvider:
         if suggested_code and suggested_confidence >= context.captcha_auto_submit_min_confidence:
             logger.info("SubHD 验证码自动提交: %s (置信度 %.0f%%)", suggested_code, suggested_confidence * 100)
             _emit(f"验证码自动提交: {suggested_code} (置信度:{suggested_confidence:.0%})")
+            self._ocr_auto_submitted = True
             return suggested_code
 
         if context.captcha_ocr_enabled and not suggested_code:

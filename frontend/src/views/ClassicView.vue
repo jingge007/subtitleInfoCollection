@@ -7,6 +7,8 @@ import { useTaskPolling } from '@/composables/useTaskPolling'
 import LogConsole from '@/components/LogConsole.vue'
 import PageHeader from '@/components/PageHeader.vue'
 import { progressPercent } from '@/utils/progress'
+import { openPath } from '@/utils/shell'
+import { statusLabel } from '@/utils/taskStatus'
 
 const concurrency = ref('8')
 const maxPages = ref('')
@@ -15,18 +17,7 @@ const starting = ref(false)
 const { state, logs, active, reset, refresh } = useTaskPolling(api.automationState)
 
 const progress = computed(() => progressPercent(state.value.current, state.value.total))
-const statusText = computed(() => {
-  const map: Record<string, string> = {
-    idle: '等待开始',
-    starting: '准备启动',
-    running: '运行中',
-    aborting: '正在中止',
-    aborted: '已中止',
-    finished: '已完成',
-    error: '执行失败',
-  }
-  return map[state.value.status] ?? state.value.status
-})
+const statusText = computed(() => statusLabel(state.value.status))
 
 async function start() {
   starting.value = true
@@ -53,10 +44,14 @@ async function abort() {
       cancelButtonText: '继续',
       type: 'warning',
     })
+  } catch {
+    return
+  }
+  try {
     await api.automationAbort()
     ElMessage.info('已请求中止任务')
-  } catch {
-    // 用户取消
+  } catch (error) {
+    ElMessage.error(error instanceof Error ? error.message : String(error))
   }
 }
 </script>
@@ -120,7 +115,7 @@ async function abort() {
         <div v-if="state.outputPaths.length" class="outputs">
           <div v-for="path in state.outputPaths" :key="path" class="output-row">
             <span class="mono" :title="path">{{ path }}</span>
-            <el-button link size="small" @click="api.shellOpenPath(path)">打开</el-button>
+            <el-button link size="small" @click="openPath(path)">打开</el-button>
           </div>
         </div>
         <div v-else class="empty">运行完成后显示产物</div>
@@ -129,7 +124,7 @@ async function abort() {
 
     <div class="app-card log-card">
       <div class="card-title">实时日志<span class="sub">按页汇总成功与失败</span></div>
-      <LogConsole :lines="logs" stretch />
+      <LogConsole :lines="logs" :log-version="state.nextLogCursor" stretch />
     </div>
   </div>
 </template>

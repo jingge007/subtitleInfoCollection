@@ -18,10 +18,12 @@ class TmdbClient:
         token: str,
         base_urls: list[str] | None = None,
         timeout: float = 30,
+        proxy: str | None = None,
     ) -> None:
         self.token = token
         self.base_urls = [url.rstrip("/") for url in (base_urls or DEFAULT_TMDB_BASE_URLS)]
         self.timeout = timeout
+        self.proxy = proxy
 
     def _headers(self) -> dict[str, str]:
         return {
@@ -56,7 +58,11 @@ class TmdbClient:
         raise CollectorError("; ".join(errors), ErrorType.NETWORK_UNREACHABLE, "tmdb")
 
     async def _request_json(self, endpoint: str, params: dict[str, object] | None = None) -> dict:
-        async with httpx.AsyncClient(timeout=self.timeout, follow_redirects=True) as client:
+        async with httpx.AsyncClient(
+            timeout=self.timeout,
+            follow_redirects=True,
+            proxy=self.proxy,
+        ) as client:
             return await self._request_json_with_client(client, endpoint, params)
 
     # 拉取指定语言的一页 discover 结果
@@ -94,7 +100,11 @@ class TmdbClient:
         pages = math.ceil(limit / TMDB_PAGE_SIZE)
         movies: list[MovieInfo] = []
 
-        async with httpx.AsyncClient(timeout=self.timeout, follow_redirects=True) as client:
+        async with httpx.AsyncClient(
+            timeout=self.timeout,
+            follow_redirects=True,
+            proxy=self.proxy,
+        ) as client:
             for page in range(1, pages + 1):
                 log and log(f"获取 TMDb 电影：{year} 第 {page}/{pages} 页")
                 # en-US / zh-CN 各一页按 id 合并，避免对每部电影再打详情接口
@@ -141,7 +151,11 @@ class TmdbClient:
         }
         if year:
             params["year"] = year
-        async with httpx.AsyncClient(timeout=self.timeout, follow_redirects=True) as client:
+        async with httpx.AsyncClient(
+            timeout=self.timeout,
+            follow_redirects=True,
+            proxy=self.proxy,
+        ) as client:
             payload = await self._request_json_with_client(client, "/search/movie", params)
             results = payload.get("results") or []
             if not results:

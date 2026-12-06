@@ -9,6 +9,7 @@ const props = withDefaults(
     autoFollow?: boolean
     fill?: boolean
     stretch?: boolean
+    logVersion?: number
   }>(),
   {
     height: 240,
@@ -16,6 +17,7 @@ const props = withDefaults(
     autoFollow: true,
     fill: false,
     stretch: false,
+    logVersion: 0,
   },
 )
 
@@ -46,8 +48,14 @@ function onScroll() {
 }
 
 watch(
-  () => props.lines.length,
-  async () => {
+  () => [props.lines.length, props.logVersion],
+  async ([length], previous) => {
+    const previousLength = Array.isArray(previous) ? previous[0] : 0
+    // 日志被清空时恢复自动跟随
+    if (length === 0 && previousLength !== 0) {
+      following.value = true
+      return
+    }
     if (!props.autoFollow || !following.value) {
       return
     }

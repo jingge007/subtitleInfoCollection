@@ -1,10 +1,12 @@
 from __future__ import annotations
 
+import hashlib
 import io
 import re
 import shutil
 import sys
 import tempfile
+import threading
 import zipfile
 from pathlib import Path
 
@@ -22,6 +24,35 @@ ARCHIVE_EXTENSIONS = {".zip", ".7z", ".rar"}
 
 # 7z.exe 在用户目录的存储位置（自动下载时使用）
 _SEVENZIP_USER_DIR = Path.home() / ".subtitle_collection" / "tools"
+
+# 固定 commit 与固定版本的下载地址，避免 master 分支内容漂移
+_SEVENZA_URL = (
+    "https://raw.githubusercontent.com/a-sync/7z-extra/"
+    "06b3a98aa42978b5b303afddcee7f6c045195357/7za.exe"
+)
+_INSTALLER_URL = "https://github.com/ip7z/7zip/releases/download/26.01/7z2601-x64.exe"
+_SEVENZA_SHA256 = "f00836a63be7ebf14e1b8c40100c59777fe3432506b330927ea1f1b7fd47ee44"
+_INSTALLER_SHA256 = "d64a0468f5b5b0b0fc5b2188450bcd655b70809d97b1c4535f2884635094377d"
+_SEVENZIP_EXE_SHA256 = "2bff20bd679d45166b8c2d039044a4ca16189e6d69ff9c82345b4c1306986ec4"
+_SEVENZIP_DLL_SHA256 = "9657871fdd714c96a3a21f59abf04abb14944516c2a10c8cb606c12a71a75957"
+
+_SEVENZIP_LOCK = threading.Lock()
+_WINDOWS_RESERVED = {"CON", "PRN", "AUX", "NUL"} | {
+    f"{prefix}{index}" for prefix in ("COM", "LPT") for index in range(1, 10)
+}
+
+
+# 计算文件的 SHA-256，读取失败视为校验不通过
+def _sha256_file(path: Path) -> str:
+    try:
+        return hashlib.sha256(path.read_bytes()).hexdigest()
+    except OSError:
+        return ""
+
+
+# 判断文件是否存在且哈希匹配
+def _verify_file(path: Path, expected: str) -> bool:
+    return path.exists() and _sha256_file(path) == expected
 
 
 def _find_sevenzip_exe() -> str | None:
@@ -66,32 +97,39 @@ def _download_sevenzip() -> str | None:
 
     _SEVENZIP_USER_DIR.mkdir(parents=True, exist_ok=True)
     sevenza_path = _SEVENZIP_USER_DIR / "7za.exe"
+    sevenzip_path = _SEVENZIP_USER_DIR / "7z.exe"
+    sevenzip_dll_path = _SEVENZIP_USER_DIR / "7z.dll"
     temp_dir = Path(tempfile.mkdtemp(prefix="7z-download-"))
     try:
-        # Step 1: 下载 7za.exe（独立版，支持 7z 格式解压）
-        if not sevenza_path.exists():
-            sevenza_url = "https://raw.githubusercontent.com/a-sync/7z-extra/master/7za.exe"
+        # Step 1: 下载并校验 7za.exe（缓存文件也要重新校验）
+        if not _verify_file(sevenza_path, _SEVENZA_SHA256):
+            sevenza_path.unlink(missing_ok=True)
             with httpx.Client(follow_redirects=True, timeout=120) as client:
-                resp = client.get(sevenza_url)
+                resp = client.get(_SEVENZA_URL)
                 resp.raise_for_status()
+            if hashlib.sha256(resp.content).hexdigest() != _SEVENZA_SHA256:
+                return None
             sevenza_path.write_bytes(resp.content)
 
-        if not sevenza_path.exists():
-            return None
-
-        # Step 2: 下载 7-Zip 安装器（内嵌 7z 压缩数据）
-        installer_url = "https://github.com/ip7z/7zip/releases/download/26.01/7z2601-x64.exe"
+        # Step 2: 下载并校验 7-Zip 安装器
         with httpx.Client(follow_redirects=True, timeout=120) as client:
-            resp = client.get(installer_url)
+            resp = client.get(_INSTALLER_URL)
             resp.raise_for_status()
         installer_data = resp.content
+        if hashlib.sha256(installer_data).hexdigest() != _INSTALLER_SHA256:
+            return None
+
+        # 已解压产物哈希匹配时直接复用
+        if _verify_file(sevenzip_path, _SEVENZIP_EXE_SHA256) and _verify_file(
+            sevenzip_dll_path, _SEVENZIP_DLL_SHA256
+        ):
+            return str(sevenzip_path)
 
         # Step 3: 在安装器中搜索 7z 签名，定位嵌入的 7z 压缩数据
         # 7-Zip 安装器是 7z SD SFX 格式：PE stub + 7z archive
         # 可能有多个 7z 签名，需要找到正确的那个
         sig = b"7z\xbc\xaf\x27\x1c"
         offset = 0
-        valid_offset = None
         while True:
             offset = installer_data.find(sig, offset)
             if offset < 0:
@@ -105,34 +143,36 @@ def _download_sevenzip() -> str | None:
                 [str(sevenza_path), "x", str(inner_path), f"-o{extract_dir}", "-y"],
                 capture_output=True,
                 timeout=30,
+                cwd=str(temp_dir),
             )
             if result.returncode == 0:
                 exe_candidates = list(extract_dir.rglob("7z.exe"))
                 dll_candidates = list(extract_dir.rglob("7z.dll"))
-                if exe_candidates:
-                    valid_offset = offset
-                    # 复制 7z.exe + 7z.dll
-                    shutil.copy2(exe_candidates[0], _SEVENZIP_USER_DIR / "7z.exe")
-                    if dll_candidates:
-                        shutil.copy2(dll_candidates[0], _SEVENZIP_USER_DIR / "7z.dll")
+                if (
+                    exe_candidates
+                    and _sha256_file(exe_candidates[0]) == _SEVENZIP_EXE_SHA256
+                    and dll_candidates
+                    and _sha256_file(dll_candidates[0]) == _SEVENZIP_DLL_SHA256
+                ):
+                    # 校验通过后才复制到用户目录
+                    shutil.copy2(exe_candidates[0], sevenzip_path)
+                    shutil.copy2(dll_candidates[0], sevenzip_dll_path)
                     break
             offset += 1
 
-        if valid_offset is None:
+        if not _verify_file(sevenzip_path, _SEVENZIP_EXE_SHA256):
             return None
-
-        result_path = str(_SEVENZIP_USER_DIR / "7z.exe")
-        if not Path(result_path).exists():
+        if not _verify_file(sevenzip_dll_path, _SEVENZIP_DLL_SHA256):
             return None
 
         # 验证 7z.exe 可用
         test_result = subprocess.run(
-            [result_path], capture_output=True, timeout=10
+            [str(sevenzip_path)], capture_output=True, timeout=10, cwd=str(temp_dir)
         )
         if test_result.returncode != 0 and test_result.returncode != 7:
             return None
 
-        return result_path
+        return str(sevenzip_path)
     except Exception:
         return None
     finally:
@@ -149,19 +189,30 @@ def _ensure_sevenzip_available() -> None:
     path = _find_sevenzip_exe()
     if not path:
         path = _download_sevenzip()
-    if path:
-        rarfile.SEVENZIP_TOOL = path
-        rarfile.tool_setup(force=True)
+    if not path:
+        raise CollectorError(
+            "未找到可用的 7-Zip，无法解压 RAR 字幕；请安装 7-Zip（https://7-zip.org）后重试。",
+            ErrorType.DOWNLOAD_FAILED,
+        )
+    rarfile.SEVENZIP_TOOL = path
+    rarfile.tool_setup(force=True)
 
 
-# 模块加载时自动配置 rarfile 的解压工具
-_ensure_sevenzip_available()
+# 首次解压 RAR 时才准备 7-Zip，避免模块导入即联网下载
+def _prepare_sevenzip() -> None:
+    with _SEVENZIP_LOCK:
+        _ensure_sevenzip_available()
 
 
 def safe_filename(value: str = "", fallback: str = "subtitle") -> str:
     """生成安全的文件名"""
     cleaned = "".join("_" if char in '\\/:*?"<>|' else char for char in value)
     cleaned = ".".join(part for part in cleaned.replace(" ", ".").split(".") if part)
+    cleaned = cleaned.rstrip(". ")
+    if not cleaned:
+        return fallback
+    if cleaned.split(".")[0].upper() in _WINDOWS_RESERVED:
+        cleaned = f"_{cleaned}"
     return cleaned[:180] or fallback
 
 
@@ -311,6 +362,7 @@ def _extract_external_archive(payload: DownloadedPayload, candidate: SubtitleCan
                 import rarfile
             except ImportError as exc:  # pragma: no cover
                 raise CollectorError("需要 rarfile 才能提取 RAR 压缩包", ErrorType.DOWNLOAD_FAILED) from exc
+            _prepare_sevenzip()
             try:
                 with rarfile.RarFile(archive_path) as archive:
                     archive.extractall(extract_dir)
