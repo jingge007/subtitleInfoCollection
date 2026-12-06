@@ -339,6 +339,18 @@ def test_upsert_env_values_allows_path_roots_and_unc(tmp_path):
     assert parsed["SUBTITLE_COLLECTION_PACKAGE_DIST_DIR"] == "\\\\server\\share\\"
 
 
+# 路径结尾反斜杠且含特殊字符时应拒绝，不能静默改写成正斜杠
+def test_upsert_env_values_rejects_ambiguous_trailing_backslash_path(tmp_path):
+    env = tmp_path / ".env"
+    env.write_text("", encoding="utf-8")
+
+    with pytest.raises(ValueError, match="反斜杠结尾"):
+        upsert_env_values(env, {"SUBTITLE_COLLECTION_DATA_DIR": "D:\\it's\\"})
+    with pytest.raises(ValueError, match="反斜杠结尾"):
+        upsert_env_values(env, {"SUBTITLE_COLLECTION_DATA_DIR": "D:\\a #b\\"})
+    assert not env.read_text(encoding="utf-8").strip()
+
+
 def test_upsert_env_values_keeps_empty_path_empty(tmp_path):
     env = tmp_path / ".env"
     env.write_text("", encoding="utf-8")
