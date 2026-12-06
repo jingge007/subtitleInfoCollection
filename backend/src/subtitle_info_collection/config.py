@@ -516,18 +516,14 @@ def _encode_env_value(key: str, value: object) -> str:
         or '"' in value
         or "\\" in value
     )
-    # dotenv 的引号解析无法安全处理“结尾反斜杠 + 后续引号”，路径字段改为未加引号或正斜杠
+    # 路径结尾反斜杠且含引号/井号/首尾空白时无法安全加引号，拒绝而不是静默改写
     if widget == "path" and value.endswith("\\"):
         if value != value.strip() or "#" in value or "'" in value or '"' in value:
-            value = value.replace("\\", "/")
-            needs_quote = (
-                value != value.strip()
-                or "#" in value
-                or "'" in value
-                or '"' in value
+            raise ValueError(
+                f"{key} 以反斜杠结尾且包含引号、井号或首尾空白，"
+                "请去掉末尾反斜杠或改用正斜杠"
             )
-        else:
-            needs_quote = False
+        needs_quote = False
     if not needs_quote:
         return value
     escaped = value.replace("\\", "\\\\").replace("'", "\\'")
