@@ -1,26 +1,40 @@
 <script setup lang="ts">
 import { ElMessage, ElMessageBox } from 'element-plus'
-import { computed, reactive, ref, watch } from 'vue'
+import { computed, onMounted, reactive, ref, watch } from 'vue'
 
-import { api } from '@/api/bridge'
+import { api, type ConfigCheckResult, type ProviderCheck } from '@/api/bridge'
 import { useTaskPolling } from '@/composables/useTaskPolling'
 import LogConsole from '@/components/LogConsole.vue'
 import PageHeader from '@/components/PageHeader.vue'
 import { progressPercent } from '@/utils/progress'
+import { openPath, openUrl } from '@/utils/shell'
+import { statusLabel } from '@/utils/taskStatus'
 
+interface ProviderRow extends ProviderCheck {
+  selected: boolean
+}
+
+const currentYear = new Date().getFullYear()
 const form = reactive({
-  year: '2026',
-  limit: '50',
+  year: String(currentYear),
+  limit: '100',
   concurrency: '2',
   interval: '8000',
   ratio: '0.70',
 })
 
-const providers = reactive([
-  { id: 'subhd', label: 'SubHD', enabled: true, configured: true },
-  { id: 'assrt', label: 'ASSRT', enabled: true, configured: true },
-  { id: 'opensubtitles', label: 'OpenSubtitles', enabled: true, configured: true },
-  { id: 'subdl', label: 'SubDL', enabled: false, configured: false },
+const providers = reactive<ProviderRow[]>([
+  { id: 'subhd', label: 'SubHD', enabled: true, configured: true, detail: '', selected: true },
+  { id: 'assrt', label: 'ASSRT', enabled: true, configured: true, detail: '', selected: true },
+  {
+    id: 'opensubtitles',
+    label: 'OpenSubtitles',
+    enabled: true,
+    configured: true,
+    detail: '',
+    selected: true,
+  },
+  { id: 'subdl', label: 'SubDL', enabled: true, configured: false, detail: '', selected: false },
 ])
 
 const { state, logs, active, reset, refresh } = useTaskPolling(api.collectorState)
@@ -34,34 +48,60 @@ const captchaError = ref('')
 const running = computed(() => state.value.status === 'running')
 const paused = computed(() => state.value.status === 'paused')
 const progress = computed(() => progressPercent(state.value.current, state.value.total))
-const statusText = computed(() => {
-  const map: Record<string, string> = {
-    idle: '空闲',
-    starting: '准备启动',
-    running: '采集中',
-    pausing: '正在暂停',
-    paused: '已暂停',
-    aborting: '正在中止',
-    aborted: '已中止',
-    finished: '已完成',
-    error: '执行失败',
-  }
-  return map[state.value.status] ?? state.value.status
-})
+const statusText = computed(() => statusLabel(state.value.status))
 
 const statNumber = (key: string) => Number(state.value.stats[key] ?? 0)
 
+// 空串不提交，交给后端按缺省值处理；非数字直接报错，避免 NaN 被序列化成 null
+function numberOrUndefined(value: string): number | undefined {
+  const text = value.trim()
+  if (!text) {
+    return undefined
+  }
+  const parsed = Number(text)
+  if (!Number.isFinite(parsed)) {
+    throw new Error('请输入有效数字')
+  }
+  return parsed
+}
+
 // 按当前排序实时计算优先级，拖动后立即同步“优先 N”
-const priorityText = (item: (typeof providers)[number], index: number) => {
+const priorityText = (item: ProviderRow, index: number) => {
+  if (!item.enabled) {
+    return '已停用'
+  }
   if (!item.configured) {
     return '未配置'
   }
-  return item.enabled ? `优先 ${index + 1}` : '已停用'
+  return `优先 ${index + 1}`
 }
 
+function applyConfig(check: ConfigCheckResult) {
+  providers.splice(
+    0,
+    providers.length,
+    ...check.providers.map((provider) => ({
+      ...provider,
+      selected: provider.enabled && provider.configured,
+    })),
+  )
+  form.concurrency = String(check.movieConcurrency)
+  form.interval = String(check.requestIntervalMs)
+  form.ratio = check.minBilingualRatio.toFixed(2)
+}
+
+onMounted(async () => {
+  try {
+    applyConfig(await api.configCheck())
+  } catch {
+    // 接口不可用时保留静态默认值，页面仍可打开
+  }
+})
+
 watch(
-  () => state.value.verification,
-  (verification) => {
+  () => state.value.verification?.verificationId ?? 0,
+  () => {
+    const verification = state.value.verification
     if (!verification) {
       captchaOpen.value = false
       return
@@ -73,19 +113,20 @@ watch(
 )
 
 async function start() {
-  if (!providers.some((item) => item.enabled)) {
-    ElMessage.warning('请至少选择一个字幕源')
+  const selected = providers.filter((item) => item.selected && item.enabled && item.configured)
+  if (selected.length === 0) {
+    ElMessage.warning('请至少选择一个已配置的字幕源')
     return
   }
   busy.value = true
   try {
     await api.collectorStart({
-      year: Number(form.year),
-      limit: Number(form.limit),
-      concurrency: Number(form.concurrency),
-      requestIntervalMs: Number(form.interval),
-      minBilingualRatio: Number(form.ratio),
-      providers: providers.filter((item) => item.enabled).map((item) => item.id),
+      year: numberOrUndefined(form.year),
+      limit: numberOrUndefined(form.limit),
+      concurrency: numberOrUndefined(form.concurrency),
+      requestIntervalMs: numberOrUndefined(form.interval),
+      minBilingualRatio: numberOrUndefined(form.ratio),
+      providers: selected.map((item) => item.id),
     })
     reset()
     await refresh()
@@ -97,13 +138,21 @@ async function start() {
 }
 
 async function pause() {
-  await api.collectorPause()
-  await refresh()
+  try {
+    await api.collectorPause()
+    await refresh()
+  } catch (error) {
+    ElMessage.error(error instanceof Error ? error.message : String(error))
+  }
 }
 
 async function resume() {
-  await api.collectorResume()
-  await refresh()
+  try {
+    await api.collectorResume()
+    await refresh()
+  } catch (error) {
+    ElMessage.error(error instanceof Error ? error.message : String(error))
+  }
 }
 
 async function abort() {
@@ -113,10 +162,14 @@ async function abort() {
       cancelButtonText: '继续采集',
       type: 'warning',
     })
+  } catch {
+    return
+  }
+  try {
     await api.collectorAbort()
     await refresh()
-  } catch {
-    // 用户取消
+  } catch (error) {
+    ElMessage.error(error instanceof Error ? error.message : String(error))
   }
 }
 
@@ -213,7 +266,12 @@ function onDrop(index: number) {
                 <circle cx="8.5" cy="15" r="1.25" />
               </svg>
             </span>
-            <el-checkbox v-model="item.enabled">{{ item.label }}</el-checkbox>
+            <el-checkbox
+              v-model="item.selected"
+              :disabled="!item.enabled || !item.configured"
+            >
+              {{ item.label }}
+            </el-checkbox>
             <span class="meta">{{ priorityText(item, index) }}</span>
           </div>
         </div>
@@ -269,13 +327,13 @@ function onDrop(index: number) {
           </div>
           <div v-if="state.stats.downloadDir" class="output-line">
             <span class="mono">{{ state.stats.downloadDir }}</span>
-            <el-button link size="small" @click="api.shellOpenPath(String(state.stats.downloadDir))">打开</el-button>
+            <el-button link size="small" @click="openPath(String(state.stats.downloadDir))">打开</el-button>
           </div>
         </div>
 
         <div class="app-card">
           <div class="card-title">实时日志<span class="sub">最近 2000 条 · 自动滚动</span></div>
-          <LogConsole :lines="logs" fill />
+          <LogConsole :lines="logs" :log-version="state.nextLogCursor" fill />
         </div>
       </div>
     </div>
@@ -290,6 +348,14 @@ function onDrop(index: number) {
           alt="验证码"
         />
         <div v-else class="captcha-placeholder">该字幕源要求在网页内完成验证，请查看下方详情链接。</div>
+        <el-button
+          v-if="state.verification.detailUrl"
+          link
+          type="primary"
+          @click="openUrl(state.verification.detailUrl)"
+        >
+          打开验证页面
+        </el-button>
         <el-input v-model="captchaCode" maxlength="8" placeholder="输入验证码" @keyup.enter="submitCaptcha" />
         <div v-if="state.verification.suggestedCode" class="hint">
           OCR 建议：{{ state.verification.suggestedCode }}（置信度

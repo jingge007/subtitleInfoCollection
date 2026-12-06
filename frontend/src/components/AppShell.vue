@@ -8,7 +8,7 @@ import { useAppStore } from '@/stores/app'
 import SideBar from './SideBar.vue'
 
 const app = useAppStore()
-const version = computed(() => app.info?.version ?? '0.2.3')
+const version = computed(() => app.info?.version ?? '')
 const status = ref<AppStatus>({
   collector: 'idle',
   parser: 'idle',
@@ -39,8 +39,19 @@ function onResize() {
   app.applyResponsive(window.innerWidth)
 }
 
+// 输入框内不拦截快捷键，避免影响文字编辑
+function isEditableTarget(target: EventTarget | null): boolean {
+  if (!(target instanceof HTMLElement)) {
+    return false
+  }
+  if (target.isContentEditable) {
+    return true
+  }
+  return ['INPUT', 'TEXTAREA', 'SELECT'].includes(target.tagName)
+}
+
 function onKeydown(event: KeyboardEvent) {
-  if (event.ctrlKey && event.key.toLowerCase() === 'b') {
+  if (event.ctrlKey && event.key.toLowerCase() === 'b' && !isEditableTarget(event.target)) {
     event.preventDefault()
     app.toggleSidebar()
   }
@@ -156,7 +167,7 @@ onBeforeUnmount(() => {
             <span class="status-dot" :class="{ busy: status.active }" />
             {{ runtimeText }}
           </span>
-          <span class="app-pill mono">v{{ version }}</span>
+          <span class="app-pill mono">{{ version ? `v${version}` : '加载中…' }}</span>
           <el-button @click="$router.push('/settings')">检查更新</el-button>
           <el-button type="primary" @click="$router.push('/collect')">开始采集</el-button>
         </div>

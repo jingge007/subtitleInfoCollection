@@ -8,6 +8,8 @@ import { useTaskPolling } from '@/composables/useTaskPolling'
 import LogConsole from '@/components/LogConsole.vue'
 import PageHeader from '@/components/PageHeader.vue'
 import { progressPercent } from '@/utils/progress'
+import { openPath } from '@/utils/shell'
+import { statusLabel } from '@/utils/taskStatus'
 
 const router = useRouter()
 const format = ref('unicloud')
@@ -16,18 +18,7 @@ const { state, logs, active, reset, refresh } = useTaskPolling(api.automationSta
 
 const progress = computed(() => progressPercent(state.value.current, state.value.total))
 
-const statusText = computed(() => {
-  const map: Record<string, string> = {
-    idle: '空闲',
-    starting: '准备启动',
-    running: '运行中',
-    finished: '执行完成',
-    error: '执行失败',
-    aborted: '已中止',
-    aborting: '正在中止',
-  }
-  return map[state.value.status] ?? state.value.status
-})
+const statusText = computed(() => statusLabel(state.value.status))
 
 async function startToday() {
   starting.value = 'today'
@@ -49,9 +40,14 @@ async function abort() {
       cancelButtonText: '继续运行',
       type: 'warning',
     })
-    await api.automationAbort()
   } catch {
-    // 用户取消
+    return
+  }
+  try {
+    await api.automationAbort()
+    ElMessage.info('已请求中止任务')
+  } catch (error) {
+    ElMessage.error(error instanceof Error ? error.message : String(error))
   }
 }
 </script>
@@ -110,7 +106,7 @@ async function abort() {
         <div v-if="state.outputPaths.length" class="outputs">
           <div v-for="path in state.outputPaths" :key="path" class="output-row">
             <span class="mono" :title="path">{{ path }}</span>
-            <el-button link size="small" @click="api.shellOpenPath(path)">打开</el-button>
+            <el-button link size="small" @click="openPath(path)">打开</el-button>
           </div>
         </div>
         <div v-if="state.error" class="error">{{ state.error }}</div>
@@ -118,7 +114,7 @@ async function abort() {
 
       <div class="app-card">
         <div class="card-title">运行日志<span class="sub">最近 2000 条</span></div>
-        <LogConsole :lines="logs" fill />
+        <LogConsole :lines="logs" :log-version="state.nextLogCursor" fill />
       </div>
     </div>
   </div>

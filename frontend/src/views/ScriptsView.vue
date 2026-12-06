@@ -14,6 +14,7 @@ import { useRouter } from 'vue-router'
 import { api } from '@/api/bridge'
 import PageHeader from '@/components/PageHeader.vue'
 import { useAppStore } from '@/stores/app'
+import { openPath } from '@/utils/shell'
 
 const router = useRouter()
 const app = useAppStore()
@@ -53,7 +54,7 @@ async function run(key: string) {
     }
     if (key === 'open-data') {
       const info = await app.loadInfo()
-      await api.shellOpenPath(info.dataDir)
+      await openPath(info.dataDir)
       return
     }
     if (key === 'reset-history') {

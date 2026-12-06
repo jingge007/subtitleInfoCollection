@@ -1,13 +1,17 @@
 <script setup lang="ts">
 import { ElMessage, ElMessageBox } from 'element-plus'
-import { computed, ref } from 'vue'
+import { computed, onMounted, ref } from 'vue'
 
 import { api, type ParserFile } from '@/api/bridge'
 import { useTaskPolling } from '@/composables/useTaskPolling'
 import LogConsole from '@/components/LogConsole.vue'
 import PageHeader from '@/components/PageHeader.vue'
+import { useAppStore } from '@/stores/app'
 import { progressPercent } from '@/utils/progress'
+import { openPath } from '@/utils/shell'
+import { statusLabel } from '@/utils/taskStatus'
 
+const app = useAppStore()
 const outputDir = ref('')
 const format = ref('unicloud')
 const files = ref<ParserFile[]>([])
@@ -20,17 +24,14 @@ const totalSize = computed(() =>
   files.value.reduce((total, item) => total + item.size, 0),
 )
 const progress = computed(() => progressPercent(state.value.current, state.value.total))
-const statusText = computed(() => {
-  const map: Record<string, string> = {
-    idle: '空闲',
-    starting: '准备解析',
-    running: '解析中',
-    aborting: '正在中止',
-    aborted: '已中止',
-    finished: '已完成',
-    error: '执行失败',
-  }
-  return map[state.value.status] ?? state.value.status
+const statusText = computed(() => statusLabel(state.value.status))
+const minSizeText = computed(() => {
+  const bytes = app.info?.minValidSubtitleBytes ?? 10 * 1024
+  return `不小于 ${Math.round(bytes / 1024)}KB`
+})
+
+onMounted(() => {
+  void app.loadInfo().catch(() => undefined)
 })
 
 function formatSize(size: number) {
@@ -55,9 +56,13 @@ async function pick() {
 }
 
 async function pickOutput() {
-  const dir = await api.shellPickDirectory()
-  if (dir) {
-    outputDir.value = dir
+  try {
+    const dir = await api.shellPickDirectory()
+    if (dir) {
+      outputDir.value = dir
+    }
+  } catch (error) {
+    ElMessage.error(error instanceof Error ? error.message : String(error))
   }
 }
 
@@ -95,8 +100,21 @@ async function start() {
 }
 
 async function abort() {
-  await api.parserAbort()
-  ElMessage.info('已请求中止解析')
+  try {
+    await ElMessageBox.confirm('确定中止当前解析任务吗？', '中止解析', {
+      confirmButtonText: '中止',
+      cancelButtonText: '继续',
+      type: 'warning',
+    })
+  } catch {
+    return
+  }
+  try {
+    await api.parserAbort()
+    ElMessage.info('已请求中止解析')
+  } catch (error) {
+    ElMessage.error(error instanceof Error ? error.message : String(error))
+  }
 }
 
 </script>
@@ -114,7 +132,7 @@ async function abort() {
         <div class="drop" @click="pick">
           <div class="big">⇩</div>
           <b>点击选择字幕文件</b>
-          <div class="hint">支持 .srt / .ass，文件需大于 100KB 且包含简体中文和英文</div>
+          <div class="hint">支持 .srt / .ass，文件需{{ minSizeText }}且包含简体中文和英文</div>
         </div>
 
         <div v-if="files.length" class="file-list">
@@ -169,14 +187,14 @@ async function abort() {
           <div v-if="state.outputPaths.length" class="outputs">
             <div v-for="path in state.outputPaths" :key="path" class="output-row">
               <span class="mono" :title="path">{{ path }}</span>
-              <el-button link size="small" @click="api.shellOpenPath(path)">打开</el-button>
+              <el-button link size="small" @click="openPath(path)">打开</el-button>
             </div>
           </div>
         </div>
 
         <div class="app-card">
           <div class="card-title">解析日志<span class="sub">自动滚动</span></div>
-          <LogConsole :lines="logs" fill />
+          <LogConsole :lines="logs" :log-version="state.nextLogCursor" fill />
         </div>
       </div>
     </div>

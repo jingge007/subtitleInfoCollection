@@ -1,11 +1,13 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from 'vue'
 import { useRouter } from 'vue-router'
+import { ElMessage } from 'element-plus'
 
 import { api, type HistoryItem } from '@/api/bridge'
 import PageHeader from '@/components/PageHeader.vue'
 import { useAppStore } from '@/stores/app'
 import { formatDateTime } from '@/utils/datetime'
+import { openPath } from '@/utils/shell'
 
 const app = useAppStore()
 const router = useRouter()
@@ -24,46 +26,57 @@ const successRate = computed(() =>
 )
 
 const dataDir = computed(() => app.info?.dataDir ?? '加载中…')
-const quickYear = computed(() => latest.value?.year ?? 2026)
-const quickLimit = computed(() => latest.value?.limit ?? 50)
+const quickYear = computed(() => latest.value?.year ?? new Date().getFullYear())
+const quickLimit = computed(() => latest.value?.limit ?? 100)
 
 onMounted(async () => {
   try {
+    await app.loadInfo()
+  } catch {
+    // 信息加载失败不阻塞历史记录展示
+  }
+  try {
     const page = await api.historyList(1, 6)
     records.value = page.items
+  } catch (error) {
+    ElMessage.error(error instanceof Error ? error.message : String(error))
   } finally {
     loading.value = false
   }
 })
 
-function goHistory(keyword = '') {
+function goHistoryByKeyword(keyword = '') {
   void router.push({ path: '/history', query: keyword ? { keyword } : {} })
+}
+
+function goHistoryByStatus(status: string) {
+  void router.push({ path: '/history', query: status ? { status } : {} })
 }
 </script>
 
 <template>
   <div>
     <PageHeader title="任务中心" subtitle="最近一次运行状态、关键指标与快捷入口">
-      <el-button @click="api.shellOpenPath(dataDir)">打开输出目录</el-button>
+      <el-button :disabled="!app.info" @click="openPath(app.info?.dataDir)">打开输出目录</el-button>
     </PageHeader>
 
     <div class="app-grid g4">
-      <button class="stat" type="button" @click="goHistory(latest ? String(latest.year) : '')">
+      <button class="stat" type="button" @click="goHistoryByKeyword(latest ? String(latest.year) : '')">
         <div class="k">电影总数</div>
         <div class="v">{{ totalMovies }}</div>
         <div class="d">{{ latest ? `${latest.year} 年榜单` : '暂无记录' }}</div>
       </button>
-      <button class="stat" type="button" @click="goHistory('success')">
+      <button class="stat" type="button" @click="goHistoryByStatus('completed,partial')">
         <div class="k">下载成功</div>
         <div class="v green">{{ successCount }}</div>
         <div class="d">占比 {{ successRate }}%</div>
       </button>
-      <button class="stat" type="button" @click="goHistory('failed')">
+      <button class="stat" type="button" @click="goHistoryByStatus('partial,failed')">
         <div class="k">失败</div>
         <div class="v red">{{ failedCount }}</div>
         <div class="d">可重跑失败项</div>
       </button>
-      <button class="stat" type="button" @click="goHistory()">
+      <button class="stat" type="button" @click="goHistoryByKeyword()">
         <div class="k">最近运行</div>
         <div class="v small mono">{{ formatDateTime(latest?.startedAt) }}</div>
         <div class="d">点击查看全部记录</div>
@@ -102,7 +115,7 @@ function goHistory(keyword = '') {
             <span class="app-tag" :class="item.failedCount > 0 ? 'fail' : 'ok'">
               {{ item.failedCount > 0 ? '部分失败' : '成功' }}
             </span>
-            <el-button link size="small" @click="goHistory()">详情</el-button>
+            <el-button link size="small" @click="goHistoryByKeyword()">详情</el-button>
           </div>
           <div v-if="records.length === 0" class="empty">暂无采集记录</div>
         </template>
