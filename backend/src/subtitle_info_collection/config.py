@@ -1,17 +1,24 @@
 from __future__ import annotations
 
+import logging
 import os
 import shutil
 import sys
+import tempfile
+import threading
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
 from . import __version__
 
 try:
-    from dotenv import load_dotenv
+    from dotenv import dotenv_values, load_dotenv
 except ImportError:  # pragma: no cover
+    dotenv_values = None
     load_dotenv = None
+
+logger = logging.getLogger(__name__)
 
 
 DEFAULT_OPENSUBTITLES_USER_AGENT = f"subtitleInfoCollection v{__version__}"
@@ -54,15 +61,16 @@ CONFIG_GROUP_LABELS = {
 def _load_dotenv(env_path: Path | None = None) -> None:
     if not load_dotenv:
         return
+    # .env 不支持变量插值，避免 token 中的 $ 片段被替换
     if env_path and env_path.exists():
-        load_dotenv(dotenv_path=env_path, override=True)
+        load_dotenv(dotenv_path=env_path, override=True, interpolate=False)
     else:
-        load_dotenv(override=True)
+        load_dotenv(override=True, interpolate=False)
 
 
 def parse_csv(value: str | None, fallback: list[str] | None = None) -> list[str]:
     items = [item.strip().lower() for item in str(value or "").split(",") if item.strip()]
-    return items or list(fallback or [])
+    return list(dict.fromkeys(items)) or list(fallback or [])
 
 
 def parse_int(value: str | None, fallback: int) -> int:
@@ -208,6 +216,7 @@ class ConfigCheckResult:
     tmdb_configured: bool
     request_interval_ms: int
     movie_concurrency: int
+    min_bilingual_ratio: float
     providers: list[ProviderConfigStatus]
     proxies_configured: bool
     warnings: list[str]
@@ -404,6 +413,12 @@ ENV_FIELD_META: list[EnvFieldMeta] = [
 ]
 
 
+# 配置项键到表单控件的映射，写入 .env 时用于区分路径字段
+_ENV_WIDGETS = {meta.key: meta.widget for meta in ENV_FIELD_META}
+_ENV_LOCK = threading.RLock()
+_ENV_BOM = b"\xef\xbb\xbf"
+
+
 def _find_existing_env(base_dir: Path) -> Path | None:
     for candidate in _env_file_candidates(base_dir):
         if candidate.exists():
@@ -424,10 +439,12 @@ def bootstrap_env_file(root: Path | None = None) -> EnvBootstrapResult:
             and existing != target
         )
         if not should_migrate:
+            _strip_env_bom(existing)
             return EnvBootstrapResult(env_path=existing, created=False)
         # 迁移只复制不删除，旧文件保留以便回滚
         target.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(existing, target)
+        _strip_env_bom(target)
         return EnvBootstrapResult(env_path=target, created=True, migrated_from=existing)
 
     env_path = base_dir / ".env"
@@ -440,62 +457,163 @@ def bootstrap_env_file(root: Path | None = None) -> EnvBootstrapResult:
         raise FileNotFoundError(f"缺少环境模板文件：{searched}")
     env_path.parent.mkdir(parents=True, exist_ok=True)
     shutil.copyfile(example_path, env_path)
+    _strip_env_bom(env_path)
     return EnvBootstrapResult(env_path=env_path, created=True)
 
 
-# 清洗 .env 行内值（去掉包裹引号）
-def clean_env_value(value: str) -> str:
-    value = value.strip()
-    if len(value) >= 2 and value[0] == value[-1] and value[0] in {'"', "'"}:
-        return value[1:-1]
-    return value
-
-
-# 从 .env 文件按行解析键值（保留注释无关，仅读 KEY=）
+# 从 .env 文件按行定位键，再交给 python-dotenv 解码取值
 def read_env_values(env_path: Path | None) -> dict[str, str]:
     if not env_path or not env_path.exists():
         return {}
-    values: dict[str, str] = {}
-    for line in env_path.read_text(encoding="utf-8").splitlines():
+    with _ENV_LOCK:
+        try:
+            text = env_path.read_text(encoding="utf-8-sig")
+        except OSError as exc:
+            logger.warning("读取 .env 失败：%s", exc)
+            return {}
+    keys: list[str] = []
+    for line in text.splitlines():
         stripped = line.strip()
         if not stripped or stripped.startswith("#") or "=" not in stripped:
             continue
-        key, value = stripped.split("=", 1)
-        key = key.strip()
+        key = stripped.split("=", 1)[0].strip()
         if key.startswith("export "):
             key = key[7:].strip()
-        values[key] = clean_env_value(value)
+        if key:
+            keys.append(key)
+    if not keys:
+        return {}
+    parsed: dict[str, str | None] = {}
+    if dotenv_values is not None:
+        try:
+            parsed = dict(dotenv_values(env_path, interpolate=False, encoding="utf-8-sig"))
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("解析 .env 失败，按空值处理：%s", exc)
+    values: dict[str, str] = {}
+    for key in keys:
+        value = parsed.get(key)
+        values[key] = "" if value is None else str(value)
     return values
 
 
-# 按行更新 .env 键值，保留原有注释与无关行
+# 按需为值加单引号，保证 python-dotenv 能原样读回
+def _encode_env_value(key: str, value: object) -> str:
+    if not isinstance(value, str):
+        raise ValueError(f"{key} 的值必须是字符串")
+    if "\r" in value or "\n" in value:
+        raise ValueError(f"{key} 不能包含换行")
+    if "${" in value:
+        raise ValueError(f"{key} 不支持变量插值")
+    widget = _ENV_WIDGETS.get(key)
+    if widget != "path" and value.endswith("\\"):
+        raise ValueError(f"{key} 不能以反斜杠结尾")
+    if not value:
+        return ""
+    needs_quote = (
+        value != value.strip()
+        or "#" in value
+        or "'" in value
+        or '"' in value
+        or "\\" in value
+    )
+    # dotenv 的引号解析无法安全处理“结尾反斜杠 + 后续引号”，路径字段改为未加引号或正斜杠
+    if widget == "path" and value.endswith("\\"):
+        if value != value.strip() or "#" in value or "'" in value or '"' in value:
+            value = value.replace("\\", "/")
+            needs_quote = (
+                value != value.strip()
+                or "#" in value
+                or "'" in value
+                or '"' in value
+            )
+        else:
+            needs_quote = False
+    if not needs_quote:
+        return value
+    escaped = value.replace("\\", "\\\\").replace("'", "\\'")
+    return f"'{escaped}'"
+
+
+# 原子替换文件，目标被占用时短暂重试
+def _replace_with_retry(temp_name: str, env_path: Path) -> None:
+    for attempt in range(3):
+        try:
+            os.replace(temp_name, env_path)
+            return
+        except PermissionError as exc:
+            if attempt == 2:
+                raise ValueError("配置文件正被占用，请稍后重试") from exc
+            time.sleep(0.1)
+
+
+# 写临时文件后原子替换，失败时清理临时文件
+def _atomic_write_text(env_path: Path, content: str) -> None:
+    env_path.parent.mkdir(parents=True, exist_ok=True)
+    handle, temp_name = tempfile.mkstemp(prefix=f".{env_path.name}.", dir=str(env_path.parent))
+    try:
+        with os.fdopen(handle, "w", encoding="utf-8", newline="") as stream:
+            stream.write(content)
+        _replace_with_retry(temp_name, env_path)
+    finally:
+        if os.path.exists(temp_name):
+            os.unlink(temp_name)
+
+
+# 剥离 .env 文件头的 UTF-8 BOM，避免首个键名带上不可见字符
+def _strip_env_bom(env_path: Path) -> None:
+    try:
+        data = env_path.read_bytes()
+    except OSError:
+        return
+    if not data.startswith(_ENV_BOM):
+        return
+    with _ENV_LOCK:
+        try:
+            content = data[len(_ENV_BOM) :].decode("utf-8")
+        except UnicodeDecodeError:
+            return
+        _atomic_write_text(env_path, content)
+
+
+# 按行更新 .env 键值，保留原有注释、无关行与换行风格
 def upsert_env_values(env_path: Path | None, values: dict[str, str]) -> None:
     if not env_path:
         return
-    env_path.parent.mkdir(parents=True, exist_ok=True)
-    lines = env_path.read_text(encoding="utf-8").splitlines() if env_path.exists() else []
-    remaining = dict(values)
-    updated_lines: list[str] = []
+    encoded = {str(key): _encode_env_value(str(key), value) for key, value in values.items()}
+    with _ENV_LOCK:
+        env_path.parent.mkdir(parents=True, exist_ok=True)
+        newline = "\n"
+        existing = ""
+        if env_path.exists():
+            try:
+                with open(env_path, "r", encoding="utf-8-sig", newline="") as stream:
+                    existing = stream.read()
+            except OSError as exc:
+                raise ValueError(f"读取配置文件失败：{exc}") from exc
+            if "\r\n" in existing:
+                newline = "\r\n"
+        remaining = dict(encoded)
+        updated_lines: list[str] = []
 
-    for line in lines:
-        stripped = line.strip()
-        key = ""
-        if stripped and not stripped.startswith("#") and "=" in stripped:
-            key = stripped.split("=", 1)[0].strip()
-            if key.startswith("export "):
-                key = key[7:].strip()
-        if key in remaining:
-            updated_lines.append(f"{key}={remaining.pop(key)}")
-        else:
-            updated_lines.append(line)
+        for line in existing.splitlines():
+            stripped = line.strip()
+            key = ""
+            if stripped and not stripped.startswith("#") and "=" in stripped:
+                key = stripped.split("=", 1)[0].strip()
+                if key.startswith("export "):
+                    key = key[7:].strip()
+            if key in remaining:
+                updated_lines.append(f"{key}={remaining.pop(key)}")
+            else:
+                updated_lines.append(line)
 
-    if remaining:
-        if updated_lines and updated_lines[-1].strip():
-            updated_lines.append("")
-        for key, value in remaining.items():
-            updated_lines.append(f"{key}={value}")
+        if remaining:
+            if updated_lines and updated_lines[-1].strip():
+                updated_lines.append("")
+            for key, value in remaining.items():
+                updated_lines.append(f"{key}={value}")
 
-    env_path.write_text("\n".join(updated_lines) + "\n", encoding="utf-8")
+        _atomic_write_text(env_path, newline.join(updated_lines) + newline)
 
 
 def evaluate_config(
@@ -504,43 +622,44 @@ def evaluate_config(
 ) -> ConfigCheckResult:
     resolved_env_path = (env_path or Path.cwd() / ".env").resolve()
     disabled = set(settings.provider_disabled)
+    warnings: list[str] = []
 
+    priority = [
+        provider
+        for provider in dict.fromkeys(settings.provider_priority)
+        if provider in PROVIDER_LABELS
+    ]
+    if not priority:
+        priority = list(DEFAULT_PROVIDER_PRIORITY)
+        warnings.append("字幕源优先级中没有可识别的源，已回退默认顺序。")
+
+    details = {
+        "subhd": "无需 Token，可直接搜索，下载时可能需要验证码。",
+        "opensubtitles": "需要 API Key、用户名和密码，搜索与下载才完整可用。",
+        "assrt": "需要 ASSRT_TOKEN 才能启用。",
+        "subdl": "需要 SUBDL_API_KEY；默认语言 ZH，最终仍以下载后中英双语校验为准。",
+    }
+    configured_by_id = {
+        "subhd": True,
+        "opensubtitles": bool(
+            settings.opensubtitles_api_key.strip()
+            and settings.opensubtitles_username.strip()
+            and settings.opensubtitles_password.strip()
+        ),
+        "assrt": bool(settings.assrt_token.strip()),
+        "subdl": bool(settings.subdl_api_key.strip()),
+    }
     provider_statuses = [
         ProviderConfigStatus(
-            id="subhd",
-            label=PROVIDER_LABELS["subhd"],
-            enabled="subhd" not in disabled,
-            configured=True,
-            detail="无需 Token，可直接搜索，下载时可能需要验证码。",
-        ),
-        ProviderConfigStatus(
-            id="opensubtitles",
-            label=PROVIDER_LABELS["opensubtitles"],
-            enabled="opensubtitles" not in disabled,
-            configured=bool(
-                settings.opensubtitles_api_key.strip()
-                and settings.opensubtitles_username.strip()
-                and settings.opensubtitles_password.strip()
-            ),
-            detail="需要 API Key、用户名和密码，搜索与下载才完整可用。",
-        ),
-        ProviderConfigStatus(
-            id="assrt",
-            label=PROVIDER_LABELS["assrt"],
-            enabled="assrt" not in disabled,
-            configured=bool(settings.assrt_token.strip()),
-            detail="需要 ASSRT_TOKEN 才能启用。",
-        ),
-        ProviderConfigStatus(
-            id="subdl",
-            label=PROVIDER_LABELS["subdl"],
-            enabled="subdl" not in disabled,
-            configured=bool(settings.subdl_api_key.strip()),
-            detail="需要 SUBDL_API_KEY；默认语言 ZH，最终仍以下载后中英双语校验为准。",
-        ),
+            id=provider,
+            label=PROVIDER_LABELS[provider],
+            enabled=provider not in disabled,
+            configured=configured_by_id[provider],
+            detail=details[provider],
+        )
+        for provider in priority
     ]
 
-    warnings = []
     if not resolved_env_path.exists():
         warnings.append("未找到 .env，本地密钥和运行配置尚未初始化。")
     if not settings.tmdb_token.strip():
@@ -558,6 +677,7 @@ def evaluate_config(
         tmdb_configured=bool(settings.tmdb_token.strip()),
         request_interval_ms=settings.request_interval_ms,
         movie_concurrency=settings.movie_concurrency,
+        min_bilingual_ratio=settings.subtitle_min_bilingual_ratio,
         providers=provider_statuses,
         proxies_configured=bool(settings.http_proxy.strip() or settings.https_proxy.strip()),
         warnings=warnings,

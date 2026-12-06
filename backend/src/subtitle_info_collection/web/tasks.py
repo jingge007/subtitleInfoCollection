@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import sys
 import threading
 import time
 from collections import deque
@@ -25,6 +26,7 @@ class TaskContext:
     error: str = ""
     stats: dict[str, Any] = field(default_factory=dict)
     outputs: list[str] = field(default_factory=list)
+    captcha_sound_enabled: bool = False
     started_at: float = 0.0
     finished_at: float = 0.0
     _lock: threading.Lock = field(init=False, repr=False)
@@ -34,6 +36,7 @@ class TaskContext:
     _verification_payload: dict[str, Any] | None = field(init=False, default=None, repr=False)
     _verification_code: str = field(init=False, default="", repr=False)
     _verification_refresh: bool = field(init=False, default=False, repr=False)
+    _verification_id: int = field(init=False, default=0, repr=False)
     _future: Any = field(init=False, default=None, repr=False)
 
     def __post_init__(self) -> None:
@@ -44,6 +47,7 @@ class TaskContext:
         self._verification_payload = None
         self._verification_code = ""
         self._verification_refresh = False
+        self._verification_id = 0
         self._future = None
 
     # 重置任务状态并清空上一轮日志
@@ -64,6 +68,8 @@ class TaskContext:
             self._verification_payload = None
             self._verification_code = ""
             self._verification_refresh = False
+            self._verification_id = 0
+            self._future = None
 
     # 更新任务状态，任务结束后记录结束时间
     def set_status(self, status: str, *, error: str = "") -> None:
@@ -91,6 +97,11 @@ class TaskContext:
         with self._lock:
             self.stats.update(values)
 
+    # 写入任务产物路径，与快照读取共享同一把锁
+    def set_outputs(self, paths: list[str]) -> None:
+        with self._lock:
+            self.outputs = [str(path) for path in paths]
+
     # 写入日志并分配递增游标
     def append_log(self, message: str) -> None:
         text = str(message).rstrip()
@@ -105,8 +116,12 @@ class TaskContext:
     def snapshot(self, log_cursor: int = 0, log_limit: int = 300) -> dict[str, Any]:
         with self._lock:
             cursor = max(0, int(log_cursor))
+            # 游标来自上一轮任务时直接归零，避免新任务日志被整体跳过
+            if cursor > self._log_seq:
+                cursor = 0
+            limit = max(1, min(int(log_limit), 1000))
             pending = [(seq, line) for seq, line in self._logs if seq > cursor]
-            selected = pending[-max(1, min(int(log_limit), 1000)) :]
+            selected = pending[:limit]
             next_cursor = selected[-1][0] if selected else max(cursor, self._log_seq)
             verification = dict(self._verification_payload) if self._verification_payload else None
             display_total = max(self.total, self.current)
@@ -127,22 +142,26 @@ class TaskContext:
 
     # 暴露验证码请求给前端，并等待人工输入或刷新
     async def request_verification(self, request: Any) -> VerificationResult:
-        payload = {
-            "provider": request.provider,
-            "providerSubtitleId": request.provider_subtitle_id,
-            "subtitleTitle": request.subtitle_title,
-            "detailUrl": request.detail_url,
-            "verificationHtml": request.verification_html,
-            "verificationImageDataUri": request.verification_image_data_uri,
-            "suggestedCode": request.suggested_code,
-            "suggestedConfidence": request.suggested_confidence,
-            "ocrMessage": request.ocr_message,
-        }
         with self._lock:
+            self._verification_id += 1
+            payload = {
+                "provider": request.provider,
+                "providerSubtitleId": request.provider_subtitle_id,
+                "subtitleTitle": request.subtitle_title,
+                "detailUrl": request.detail_url,
+                "verificationHtml": request.verification_html,
+                "verificationImageDataUri": request.verification_image_data_uri,
+                "suggestedCode": request.suggested_code,
+                "suggestedConfidence": request.suggested_confidence,
+                "ocrMessage": request.ocr_message,
+                "verificationId": self._verification_id,
+            }
             self._verification_payload = payload
             self._verification_refresh = False
             self._verification_code = ""
             self._verification_event.clear()
+        if self.captcha_sound_enabled:
+            self._play_captcha_sound()
         self.append_log(f"[验证码] {request.provider} 需要人工校验")
 
         deadline = time.monotonic() + 300
@@ -150,7 +169,7 @@ class TaskContext:
             if self.status in {"aborting", "aborted"}:
                 self.clear_verification()
                 return VerificationResult(code="")
-            if await asyncio.to_thread(self._verification_event.wait, 0.5):
+            if self._verification_event.is_set():
                 with self._lock:
                     code = self._verification_code
                     refresh = self._verification_refresh
@@ -159,10 +178,22 @@ class TaskContext:
                 if refresh:
                     return VerificationResult(refresh=True)
                 return VerificationResult(code=code)
+            await asyncio.sleep(0.5)
 
         self.clear_verification()
         self.append_log("[验证码] 等待超时，已跳过当前验证码")
         return VerificationResult(code="")
+
+    # 播放系统提示音，失败不影响验证码流程
+    def _play_captcha_sound(self) -> None:
+        if sys.platform != "win32":
+            return
+        try:
+            import winsound
+
+            winsound.MessageBeep(winsound.MB_ICONASTERISK)
+        except Exception as exc:  # noqa: BLE001
+            self.append_log(f"[验证码] 提示音播放失败：{exc}")
 
     # 接收前端提交的验证码
     def submit_verification(self, code: str) -> None:
@@ -188,6 +219,12 @@ class TaskContext:
         with self._lock:
             self._future = future
 
+    # 线程安全地读取当前任务 Future
+    @property
+    def current_future(self) -> Any:
+        with self._lock:
+            return self._future
+
     # 取消后台协程
     def cancel(self) -> None:
         with self._lock:
@@ -210,6 +247,7 @@ class TaskRuntime:
             if self._loop is not None:
                 return self._loop
             loop = asyncio.new_event_loop()
+            loop.set_exception_handler(self._handle_loop_exception)
             thread = threading.Thread(
                 target=loop.run_forever,
                 name="subtitle-web-task-loop",
@@ -220,11 +258,36 @@ class TaskRuntime:
             self._thread = thread
             return loop
 
+    # 记录任务事件循环中未被捕获的异常
+    @staticmethod
+    def _handle_loop_exception(loop: asyncio.AbstractEventLoop, context: dict[str, Any]) -> None:
+        message = context.get("message") or "任务事件循环出现未处理异常"
+        exception = context.get("exception")
+        detail = f"{message}：{exception}" if exception else str(message)
+        print(f"[task-loop] {detail}", file=sys.stderr)
+
     # 提交协程并返回 concurrent.futures.Future
     def submit(self, context: TaskContext, coroutine: Coroutine[Any, Any, Any]) -> Any:
         future = asyncio.run_coroutine_threadsafe(coroutine, self._ensure_loop())
         context.set_future(future)
+        future.add_done_callback(lambda item: self._on_task_done(context, item))
         return future
+
+    # 记录后台任务异常；只处理当前任务的 Future，避免串到新任务
+    def _on_task_done(self, context: TaskContext, future: Any) -> None:
+        if future is not context.current_future:
+            return
+        if future.cancelled():
+            if context.status == "aborting":
+                context.set_status("aborted")
+            return
+        try:
+            future.result()
+        except asyncio.CancelledError:
+            return
+        except Exception as exc:  # noqa: BLE001
+            context.set_status("error", error=str(exc))
+            context.append_log(f"任务异常结束：{exc}")
 
     # 判断任务是否仍处于活动状态
     @staticmethod

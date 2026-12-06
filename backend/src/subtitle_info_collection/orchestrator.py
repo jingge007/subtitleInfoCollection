@@ -565,7 +565,8 @@ class SubtitleCollectionOrchestrator:
                                         break
                             async with state_lock:
                                 downloaded_ok = any(
-                                    r.provider_subtitle_id
+                                    r.provider == candidate_to_download.provider
+                                    and r.provider_subtitle_id
                                     == candidate_to_download.provider_subtitle_id
                                     for r in download_results
                                 )
@@ -653,7 +654,11 @@ class SubtitleCollectionOrchestrator:
                 movie_success_count=movie_success_count,
                 movie_failed_count=movie_failed_count,
             )
-            self.storage and self.storage.finish_task_run(run_id, run_status, result)
+            self.storage and self.storage.finish_task_run(
+                run_id,
+                "partial" if run_status == "completed" and movie_failed_count > 0 else run_status,
+                result,
+            )
             if run_status == "aborted":
                 self.log(f"[{datetime.now().strftime('%H:%M:%S')}] 字幕采集任务已中止")
             else:
@@ -678,7 +683,10 @@ class SubtitleCollectionOrchestrator:
                         pass
 
     async def _resolve_movies(self, config: TaskConfig) -> list[MovieInfo]:
-        client = TmdbClient(config.tmdb_token)
+        client = TmdbClient(
+            config.tmdb_token,
+            proxy=proxy_from_mapping(config.proxies),
+        )
         return await client.fetch_top_movies(
             config.year,
             config.limit,
@@ -1000,6 +1008,9 @@ class SubtitleCollectionOrchestrator:
                                 captcha_ocr_enabled=config.subhd_captcha_ocr_enabled,
                                 captcha_auto_submit_min_confidence=(
                                     config.subhd_captcha_auto_submit_min_confidence
+                                ),
+                                captcha_ocr_max_attempts=(
+                                    config.subhd_captcha_ocr_max_attempts
                                 ),
                                 deadline_monotonic=deadline,
                             ),

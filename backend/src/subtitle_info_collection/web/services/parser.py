@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -42,7 +43,7 @@ def inspect_subtitle_files(paths: list[str]) -> list[dict[str, Any]]:
             items.append(item)
             continue
         if item["size"] < MIN_VALID_SUBTITLE_BYTES:
-            item["reason"] = f"文件小于 100KB（当前 {item['size'] / 1024:.1f} KB）"
+            item["reason"] = f"文件小于 10KB（当前 {item['size'] / 1024:.1f} KB）"
             items.append(item)
             continue
         try:
@@ -65,9 +66,9 @@ async def run_parser(
     output_dir: Path,
     tmdb_token: str,
     unicloud_import_format: bool,
+    proxy: str | None = None,
 ) -> dict[str, Any]:
-    paths = [Path(item).expanduser() for item in files if str(item).strip()]
-    context.reset(total=len(paths))
+    paths = [Path(item).expanduser() for item in files]
     context.set_status("running")
     context.update_stats(
         totalCount=len(paths),
@@ -75,8 +76,6 @@ async def run_parser(
         failureCount=0,
         exportCount=0,
     )
-    if not paths:
-        raise ValueError("请至少选择一个字幕文件")
 
     output_dir.mkdir(parents=True, exist_ok=True)
     movies_by_id: dict[str, dict[str, Any]] = {}
@@ -90,7 +89,7 @@ async def run_parser(
             context.set_progress(index - 1, len(paths), path.name)
             context.append_log(f"解析字幕：{path.name}")
             try:
-                parsed = await parse_local_subtitle_file(path, tmdb_token)
+                parsed = await parse_local_subtitle_file(path, tmdb_token, proxy=proxy)
                 payload = parsed.payload()
                 movie_id = str(payload["movieId"])
                 movies_by_id[movie_id] = dict(payload["movieData"])
@@ -152,7 +151,7 @@ async def run_parser(
             *[str(path) for path in subtitles_export.paths],
             *[str(path) for path in index_export.paths],
         ]
-        context.outputs = output_paths
+        context.set_outputs(output_paths)
         context.set_status("finished")
         context.append_log(
             f"解析完成：成功 {success_count}，失败 {failure_count}，"
@@ -169,6 +168,10 @@ async def run_parser(
             "failureCount": failure_count,
             "exportCount": len(subtitles),
         }
+    except asyncio.CancelledError:
+        context.set_status("aborted")
+        context.append_log("解析任务已中止")
+        raise
     except Exception as exc:  # noqa: BLE001
         context.set_status("error", error=str(exc))
         context.append_log(f"解析任务失败：{exc}")

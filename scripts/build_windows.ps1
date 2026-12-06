@@ -40,7 +40,16 @@ function Get-EnvValue {
   if (!$match.Success) {
     return ""
   }
-  return $match.Groups[1].Value.Trim().Trim('"').Trim("'")
+  $raw = $match.Groups[1].Value.Trim()
+  if ($raw.Length -ge 2 -and $raw.StartsWith("'") -and $raw.EndsWith("'")) {
+    $inner = $raw.Substring(1, $raw.Length - 2)
+    return [regex]::Replace($inner, "\\([\\'])", '$1')
+  }
+  if ($raw.Length -ge 2 -and $raw.StartsWith('"') -and $raw.EndsWith('"')) {
+    $inner = $raw.Substring(1, $raw.Length - 2)
+    return [regex]::Replace($inner, '\\([\\"])', '$1')
+  }
+  return $raw
 }
 
 $configuredDistPath = Get-EnvValue (Join-Path $Root ".env") "SUBTITLE_COLLECTION_PACKAGE_DIST_DIR"

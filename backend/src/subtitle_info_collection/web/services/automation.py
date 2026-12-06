@@ -25,7 +25,6 @@ async def run_todays_lines(
     env_path: Path,
     unicloud_import_format: bool,
 ) -> dict[str, Any]:
-    context.reset()
     context.set_status("running")
     try:
         options = TodaysLinesAutomationOptions(
@@ -53,7 +52,7 @@ async def run_todays_lines(
             "translationFilledCount": result.translation_filled_count,
             "translationFailureCount": result.translation_failure_count,
         }
-        context.outputs = list(payload["outputPaths"])
+        context.set_outputs(list(payload["outputPaths"]))
         context.update_stats(
             totalCount=result.total_count,
             inputCount=result.input_count,
@@ -82,7 +81,6 @@ async def run_classic_lines(
     concurrency: int = 8,
     max_pages: int | None = None,
 ) -> dict[str, Any]:
-    context.reset()
     context.set_status("running")
     try:
         options = ClassicLinesAutomationOptions(
@@ -100,7 +98,7 @@ async def run_classic_lines(
         )
         result = await runner.run()
         payload = result.to_dict()
-        context.outputs = list(payload["outputPaths"])
+        context.set_outputs(list(payload["outputPaths"]))
         context.update_stats(
             totalMovies=result.total_movies,
             failedMovies=result.failed_movies,

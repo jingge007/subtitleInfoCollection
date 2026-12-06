@@ -141,6 +141,8 @@ class UpdateService:
             raise RuntimeError("当前运行形态不支持自更新")
         with self._lock:
             info = self._pending
+            if self._state.get("status") == "downloading":
+                raise RuntimeError("更新包正在下载中")
         if info is None:
             raise RuntimeError("请先检查更新")
 
@@ -168,9 +170,10 @@ class UpdateService:
             raise RuntimeError("当前运行形态不支持自更新")
         with self._lock:
             info = self._pending
-            self._state.update(status="restarting")
         if info is None:
             raise RuntimeError("没有可安装的更新")
+        with self._lock:
+            self._state.update(status="restarting")
         try:
             self._get_manager().apply_updates_and_restart(info)
         except Exception as exc:  # noqa: BLE001

@@ -1,4 +1,4 @@
-﻿"""Automation script integrations."""
+"""自动化脚本集成入口。"""
 
 from .classic_lines import (
     ClassicLinesAutomationOptions,

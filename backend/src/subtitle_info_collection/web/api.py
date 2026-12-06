@@ -1,11 +1,14 @@
 from __future__ import annotations
 
+import concurrent.futures
 import os
 import shutil
 import sys
 import threading
+import webbrowser
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
 
 from .. import __version__
 from ..config import (
@@ -13,16 +16,19 @@ from ..config import (
     ENV_FIELD_META,
     AppSettings,
     bootstrap_env_file,
+    evaluate_config,
     read_env_values,
     upsert_env_values,
 )
+from ..engines.subtitle_engine import MIN_VALID_SUBTITLE_BYTES
 from ..orchestrator import CollectionControl
 from ..storage import AppStorage
 from .services.automation import run_classic_lines, run_todays_lines
-from .services.collection import run_collection
+from .services.collection import build_task_config, run_collection
 from .services.parser import inspect_subtitle_files, run_parser
 from .tasks import ACTIVE_STATUSES, TaskContext, TaskRuntime
 from .updater import UpdateService, detect_run_mode
+from ..adapters.base import proxy_from_mapping
 
 
 def _project_root() -> Path:
@@ -50,6 +56,9 @@ class AppApi:
         self._parser = TaskContext("parser")
         self._automation = TaskContext("automation")
         self._control: CollectionControl | None = None
+        self._storage_cache: AppStorage | None = None
+        self._storage_cache_path: Path | None = None
+        self._storage_lock = threading.Lock()
         self._run_mode = detect_run_mode()
         self._updater = UpdateService(
             __version__,
@@ -72,6 +81,7 @@ class AppApi:
                 "platform": sys.platform,
                 "frozen": bool(getattr(sys, "frozen", False)),
                 "runMode": self._run_mode,
+                "minValidSubtitleBytes": MIN_VALID_SUBTITLE_BYTES,
             }
 
     def app_check_update(self) -> dict[str, Any]:
@@ -115,6 +125,27 @@ class AppApi:
             for context in (self._collector, self._parser, self._automation)
         )
 
+    # 关闭窗口前中止全部任务，等待共享预算后放行
+    def shutdown_tasks(self, timeout: float = 3.0) -> None:
+        if not self.app_has_active_tasks():
+            return
+        self.collector_abort()
+        self.parser_abort()
+        self.automation_abort()
+        futures = [
+            context.current_future
+            for context in (self._collector, self._parser, self._automation)
+            if context.current_future is not None
+        ]
+        if not futures:
+            return
+        _, pending = concurrent.futures.wait(futures, timeout=max(0.0, float(timeout)))
+        if pending:
+            print(
+                f"[shutdown] {len(pending)} 个任务在 {timeout:.1f}s 内未结束，强制关闭",
+                file=sys.stderr,
+            )
+
     def app_status(self) -> dict[str, Any]:
         """返回各任务的运行状态概览，供顶栏展示真实状态。"""
         return {
@@ -154,7 +185,25 @@ class AppApi:
     def config_save(self, values: dict[str, str]) -> None:
         if not isinstance(values, dict):
             raise ValueError("配置内容格式不正确")
-        normalized = {str(key): str(value) for key, value in values.items()}
+        meta_by_key = {meta.key: meta for meta in ENV_FIELD_META}
+        normalized: dict[str, str] = {}
+        for raw_key, raw_value in values.items():
+            key = str(raw_key)
+            meta = meta_by_key.get(key)
+            if meta is None:
+                raise ValueError(f"未知配置项：{key}")
+            value = str(raw_value)
+            if "\r" in value or "\n" in value:
+                raise ValueError(f"{meta.label}不能包含换行")
+            if meta.widget in {"int", "float", "optional_int"} and value.strip():
+                try:
+                    float(value.strip())
+                except ValueError as exc:
+                    raise ValueError(f"{meta.label}必须是数字") from exc
+            if meta.widget == "path":
+                text = value.strip()
+                value = str(Path(text)) if text else ""
+            normalized[key] = value
         with self._settings_lock:
             upsert_env_values(self._bootstrap.env_path, normalized)
             for key, value in normalized.items():
@@ -163,22 +212,73 @@ class AppApi:
                 else:
                     os.environ.pop(key, None)
             self._settings = AppSettings.from_env(self._bootstrap.env_path)
+            self._invalidate_storage()
+
+    def config_check(self) -> dict[str, Any]:
+        with self._settings_lock:
+            check = evaluate_config(self._settings, self._bootstrap.env_path)
+        return {
+            "envPath": str(check.env_path),
+            "envExists": check.env_exists,
+            "dataDir": str(check.data_dir),
+            "dataDirExists": check.data_dir_exists,
+            "tmdbConfigured": check.tmdb_configured,
+            "requestIntervalMs": check.request_interval_ms,
+            "movieConcurrency": check.movie_concurrency,
+            "minBilingualRatio": check.min_bilingual_ratio,
+            "providers": [
+                {
+                    "id": provider.id,
+                    "label": provider.label,
+                    "enabled": provider.enabled,
+                    "configured": provider.configured,
+                    "detail": provider.detail,
+                }
+                for provider in check.providers
+            ],
+            "proxiesConfigured": check.proxies_configured,
+            "warnings": list(check.warnings),
+        }
 
     # ---------- 历史 ----------
 
     def _storage(self) -> AppStorage:
         with self._settings_lock:
-            return AppStorage(self._settings.database_path)
+            database_path = self._settings.database_path
+        with self._storage_lock:
+            if self._storage_cache is not None and self._storage_cache_path == database_path:
+                return self._storage_cache
+            self._storage_cache = AppStorage(database_path)
+            self._storage_cache_path = database_path
+            return self._storage_cache
+
+    # 配置变更后丢弃缓存，避免继续使用旧数据库路径
+    def _invalidate_storage(self) -> None:
+        with self._storage_lock:
+            self._storage_cache = None
+            self._storage_cache_path = None
 
     def history_list(
         self,
         page: int = 1,
         page_size: int = 20,
         keyword: str = "",
+        status: str = "",
     ) -> dict[str, Any]:
-        page = max(1, int(page))
-        page_size = min(max(1, int(page_size)), 200)
-        runs, total = self._storage().list_task_runs_page(page, page_size, keyword)
+        try:
+            page_number = max(1, int(page))
+        except (TypeError, ValueError):
+            page_number = 1
+        try:
+            size = min(max(1, int(page_size)), 200)
+        except (TypeError, ValueError):
+            size = 20
+        runs, total = self._storage().list_task_runs_page(
+            page_number,
+            size,
+            str(keyword or ""),
+            str(status or ""),
+        )
         items = [
             {
                 "id": run.get("id"),
@@ -199,8 +299,8 @@ class AppApi:
         return {
             "items": items,
             "total": total,
-            "page": page,
-            "pageSize": page_size,
+            "page": page_number,
+            "pageSize": size,
         }
 
     def history_reset(self) -> None:
@@ -216,6 +316,13 @@ class AppApi:
 
     def collector_start(self, options: dict[str, Any]) -> bool:
         self._ensure_not_active(self._collector, "采集任务")
+        with self._settings_lock:
+            settings = self._settings
+            config = build_task_config(settings, dict(options or {}), self._bootstrap.env_path)
+            captcha_sound_enabled = settings.captcha_sound_enabled
+        if not config.tmdb_token.strip():
+            raise ValueError("缺少 TMDB_TOKEN，无法获取电影榜单")
+        storage = self._storage()
         self._collector.reset()
         self._collector.set_status("starting")
         self._control = CollectionControl()
@@ -223,9 +330,9 @@ class AppApi:
             self._collector,
             run_collection(
                 self._collector,
-                self._settings,
-                self._storage(),
-                dict(options or {}),
+                config,
+                captcha_sound_enabled,
+                storage,
                 self._control,
             ),
         )
@@ -244,6 +351,8 @@ class AppApi:
             self._collector.set_status("running")
 
     def collector_abort(self) -> None:
+        if self._collector.status not in ACTIVE_STATUSES:
+            return
         if self._control is not None:
             self._control.abort()
         self._collector.set_status("aborting")
@@ -293,20 +402,26 @@ class AppApi:
         files = options.get("files")
         if not isinstance(files, list) or not files:
             raise ValueError("请先选择字幕文件")
+        cleaned_files = [str(item).strip() for item in files if str(item).strip()]
+        if not cleaned_files:
+            raise ValueError("请先选择字幕文件")
         with self._settings_lock:
             default_output = self._settings.data_dir / "parsed"
+            tmdb_token = self._settings.tmdb_token
+            proxy = proxy_from_mapping(self._settings.proxies())
         output_dir = Path(str(options.get("outputDir") or default_output)).expanduser()
         unicloud = str(options.get("format") or "unicloud") == "unicloud"
-        self._parser.reset(total=len(files))
+        self._parser.reset(total=len(cleaned_files))
         self._parser.set_status("starting")
         self._runtime.submit(
             self._parser,
             run_parser(
                 self._parser,
-                [str(path) for path in files],
+                cleaned_files,
                 output_dir,
-                self._settings.tmdb_token,
+                tmdb_token,
                 unicloud,
+                proxy=proxy,
             ),
         )
         return True
@@ -315,6 +430,8 @@ class AppApi:
         return self._parser.snapshot(log_cursor)
 
     def parser_abort(self) -> None:
+        if self._parser.status not in ACTIVE_STATUSES:
+            return
         self._parser.set_status("aborting")
         self._parser.cancel()
 
@@ -322,14 +439,16 @@ class AppApi:
 
     def automation_start_todays(self, options: dict[str, Any]) -> bool:
         self._ensure_not_active(self._automation, "自动化任务")
+        unicloud = str(options.get("format") or "unicloud") == "unicloud"
+        with self._settings_lock:
+            data_dir = self._settings.data_dir
         self._automation.reset()
         self._automation.set_status("starting")
-        unicloud = str(options.get("format") or "unicloud") == "unicloud"
         self._runtime.submit(
             self._automation,
             run_todays_lines(
                 self._automation,
-                self._settings.data_dir,
+                data_dir,
                 self._bootstrap.env_path,
                 unicloud,
             ),
@@ -338,18 +457,31 @@ class AppApi:
 
     def automation_start_classic(self, options: dict[str, Any]) -> bool:
         self._ensure_not_active(self._automation, "自动化任务")
-        self._automation.reset()
-        self._automation.set_status("starting")
         unicloud = str(options.get("format") or "unicloud") == "unicloud"
         max_pages_raw = str(options.get("maxPages") or "").strip()
-        max_pages = int(max_pages_raw) if max_pages_raw.isdigit() else None
+        max_pages: int | None = None
+        if max_pages_raw:
+            if not max_pages_raw.isdigit() or int(max_pages_raw) <= 0:
+                raise ValueError("最大页数必须为正整数，留空表示不限制")
+            max_pages = int(max_pages_raw)
+        concurrency_raw = str(options.get("concurrency") or "").strip()
+        concurrency = 8
+        if concurrency_raw:
+            try:
+                concurrency = int(concurrency_raw)
+            except ValueError as exc:
+                raise ValueError("并发数必须是整数") from exc
+        with self._settings_lock:
+            data_dir = self._settings.data_dir
+        self._automation.reset()
+        self._automation.set_status("starting")
         self._runtime.submit(
             self._automation,
             run_classic_lines(
                 self._automation,
-                self._settings.data_dir,
+                data_dir,
                 unicloud,
-                int(options.get("concurrency") or 8),
+                concurrency,
                 max_pages,
             ),
         )
@@ -359,6 +491,8 @@ class AppApi:
         return self._automation.snapshot(log_cursor)
 
     def automation_abort(self) -> None:
+        if self._automation.status not in ACTIVE_STATUSES:
+            return
         self._automation.set_status("aborting")
         self._automation.cancel()
 
@@ -369,6 +503,16 @@ class AppApi:
         if not target.exists():
             raise FileNotFoundError(f"路径不存在：{target}")
         os.startfile(str(target))  # type: ignore[attr-defined]
+        return True
+
+    def shell_open_url(self, url: str) -> bool:
+        text = str(url or "").strip()
+        if not text:
+            raise ValueError("链接为空")
+        parsed = urlparse(text)
+        if parsed.scheme not in {"http", "https"}:
+            raise ValueError("只允许打开 http/https 链接")
+        webbrowser.open(text)
         return True
 
     def shell_pick_directory(self) -> str | None:
