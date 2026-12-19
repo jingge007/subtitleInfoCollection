@@ -1,3 +1,5 @@
+from contextlib import closing
+
 from subtitle_info_collection.models import MovieInfo, SubtitleCandidate
 from subtitle_info_collection.orchestrator import get_run_paths
 from subtitle_info_collection.storage import AppStorage
@@ -120,3 +122,59 @@ def test_storage_closes_connections_and_enables_wal(tmp_path):
         connection.close()
 
     assert database.exists()
+
+
+def test_storage_batch_saves_movies_and_candidates(tmp_path):
+    storage = AppStorage(tmp_path / "app.sqlite3")
+    storage.save_movies(
+        [
+            MovieInfo(movie_id="tmdb-1", title="One", year=2026),
+            MovieInfo(movie_id="tmdb-2", title="Two", year=2026),
+        ]
+    )
+    storage.save_candidates(
+        [
+            SubtitleCandidate(
+                provider="subhd",
+                provider_subtitle_id="s1",
+                movie_id="tmdb-1",
+                movie_title="One",
+                subtitle_title="One.srt",
+                subtitle_format="srt",
+            ),
+            SubtitleCandidate(
+                provider="subdl",
+                provider_subtitle_id="s2",
+                movie_id="tmdb-2",
+                movie_title="Two",
+                subtitle_title="Two.srt",
+                subtitle_format="srt",
+            ),
+        ]
+    )
+
+    with closing(storage._connect()) as connection:
+        movie_count = connection.execute("select count(*) from movies").fetchone()[0]
+        candidate_count = connection.execute(
+            "select count(*) from subtitle_candidates"
+        ).fetchone()[0]
+
+    assert movie_count == 2
+    assert candidate_count == 2
+
+
+def test_storage_recovers_only_running_task_runs(tmp_path):
+    storage = AppStorage(tmp_path / "app.sqlite3")
+    running_id = storage.create_task_run(2026, 10)
+    completed_id = storage.create_task_run(2026, 10)
+    storage.finish_task_run(completed_id, "completed", {"movieCount": 1})
+
+    recovered = storage.recover_interrupted_runs()
+    rows = {row["id"]: row for row in storage.list_task_runs()}
+
+    assert recovered == 1
+    assert rows[running_id]["status"] == "aborted"
+    assert rows[running_id]["finished_at"]
+    assert rows[running_id]["result"]["error"]
+    assert rows[completed_id]["status"] == "completed"
+    assert storage.recover_interrupted_runs() == 0

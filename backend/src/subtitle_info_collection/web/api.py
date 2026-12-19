@@ -64,6 +64,7 @@ class AppApi:
             __version__,
             run_mode=self._run_mode,
         )
+        self._recover_interrupted_runs()
 
     def bind_window(self, window: Any) -> None:
         """壳创建窗口后回填，供文件对话框使用。"""
@@ -183,6 +184,8 @@ class AppApi:
         ]
 
     def config_save(self, values: dict[str, str]) -> None:
+        if self.app_has_active_tasks():
+            raise RuntimeError("任务运行中，请先停止采集、解析或自动化任务")
         if not isinstance(values, dict):
             raise ValueError("配置内容格式不正确")
         meta_by_key = {meta.key: meta for meta in ENV_FIELD_META}
@@ -257,6 +260,18 @@ class AppApi:
         with self._storage_lock:
             self._storage_cache = None
             self._storage_cache_path = None
+
+    # 启动时恢复上次异常退出遗留的运行中记录，失败不阻塞应用启动
+    def _recover_interrupted_runs(self) -> None:
+        try:
+            recovered = self._storage().recover_interrupted_runs()
+            if recovered:
+                print(
+                    f"[storage] 已将 {recovered} 条未完成任务标记为已中止",
+                    file=sys.stderr,
+                )
+        except Exception as exc:  # noqa: BLE001 - 历史库异常不能阻止启动
+            print(f"[storage] 恢复未完成任务失败：{exc}", file=sys.stderr)
 
     def history_list(
         self,

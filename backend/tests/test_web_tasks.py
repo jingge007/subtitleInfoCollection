@@ -130,6 +130,19 @@ async def test_request_verification_plays_sound_when_enabled(monkeypatch):
     assert calls == [FakeWinsound.MB_ICONASTERISK]
 
 
+@pytest.mark.asyncio
+async def test_cancelled_verification_wait_clears_payload():
+    context = TaskContext("test")
+    task = asyncio.create_task(context.request_verification(_verification_request()))
+    await _wait_for(lambda: context.snapshot()["verification"] is not None)
+
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    assert context.snapshot()["verification"] is None
+
+
 def test_current_future_is_thread_safe_accessor():
     context = TaskContext("test")
     future = concurrent.futures.Future()

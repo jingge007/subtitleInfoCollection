@@ -5,7 +5,7 @@ import threading
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
-from typing import Callable
+from typing import Any, Callable
 
 from .adapters.assrt import AssrtProvider
 from .adapters.base import (
@@ -94,7 +94,6 @@ class CollectionControl:
         self._paused = False
         self._loop: asyncio.AbstractEventLoop | None = None
         self._resume_event: asyncio.Event | None = None
-        self._abort_event = threading.Event()
 
     # 绑定当前 asyncio 事件循环，供跨线程控制
     def bind_loop(self, loop: asyncio.AbstractEventLoop) -> None:
@@ -131,12 +130,7 @@ class CollectionControl:
         with self._lock:
             self._aborted = True
             self._paused = False
-        self._abort_event.set()
         self._schedule(self._set_resume_event)
-
-    # 线程安全触发验证码等待提前结束
-    def wake_verification_waiters(self) -> None:
-        self._abort_event.set()
 
     # 供验证码等待轮询：中止时返回 True
     def verification_should_stop(self) -> bool:
@@ -314,6 +308,20 @@ class SubtitleCollectionOrchestrator:
             payload["currentMovie"] = current_movie
         self.progress(payload)
 
+    # 在线程池执行历史库写入，失败只记录日志不中断采集
+    async def _persist_storage(
+        self,
+        label: str,
+        method_name: str,
+        *args: Any,
+    ) -> None:
+        if self.storage is None:
+            return
+        try:
+            await asyncio.to_thread(getattr(self.storage, method_name), *args)
+        except Exception as exc:  # noqa: BLE001 - 历史记录失败不能中断采集
+            self.log(f"[存储] 保存{label}失败：{exc}")
+
     async def run(self, config: TaskConfig) -> dict[str, object]:
         started_at = datetime.now()
         self.control.bind_loop(asyncio.get_running_loop())
@@ -322,7 +330,16 @@ class SubtitleCollectionOrchestrator:
         paths.output_dir.mkdir(parents=True, exist_ok=True)
         paths.download_dir.mkdir(parents=True, exist_ok=True)
         download_dir_str = str(paths.download_dir)
-        run_id = self.storage.create_task_run(config.year, config.limit) if self.storage else 0
+        run_id = 0
+        if self.storage is not None:
+            try:
+                run_id = await asyncio.to_thread(
+                    self.storage.create_task_run,
+                    config.year,
+                    config.limit,
+                )
+            except Exception as exc:  # noqa: BLE001 - 历史记录失败不能中断采集
+                self.log(f"[存储] 创建任务记录失败：{exc}")
 
         registry = create_provider_registry(config)
         providers = select_providers(config, registry)
@@ -384,8 +401,7 @@ class SubtitleCollectionOrchestrator:
                 f"电影并发={movie_concurrency}"
             )
             movies = await self._resolve_movies(config)
-            for movie in movies:
-                self.storage and self.storage.save_movie(movie)
+            await self._persist_storage("电影列表", "save_movies", movies)
             self.log(f"[{datetime.now().strftime('%H:%M:%S')}] 电影列表数量：{len(movies)}")
             # 拉表后立即固定显示电影总数，成功/失败从 0 起实时累加
             emit_stats_locked()
@@ -490,9 +506,11 @@ class SubtitleCollectionOrchestrator:
                         async with state_lock:
                             best_candidates.append(best)
                             all_candidates.extend(sorted_candidates)
-                            if self.storage:
-                                for item in sorted_candidates:
-                                    self.storage.save_candidate(item)
+                        await self._persist_storage(
+                            "字幕候选",
+                            "save_candidates",
+                            sorted_candidates,
+                        )
                         self.log(
                             f"[{datetime.now().strftime('%H:%M:%S')}] {provider.id} 命中 "
                             f"{len(sorted_candidates)} 条，推荐：{best.provider}/{best.subtitle_title}"
@@ -654,11 +672,16 @@ class SubtitleCollectionOrchestrator:
                 movie_success_count=movie_success_count,
                 movie_failed_count=movie_failed_count,
             )
-            self.storage and self.storage.finish_task_run(
-                run_id,
-                "partial" if run_status == "completed" and movie_failed_count > 0 else run_status,
-                result,
-            )
+            if run_id:
+                await self._persist_storage(
+                    "任务结果",
+                    "finish_task_run",
+                    run_id,
+                    "partial"
+                    if run_status == "completed" and movie_failed_count > 0
+                    else run_status,
+                    result,
+                )
             if run_status == "aborted":
                 self.log(f"[{datetime.now().strftime('%H:%M:%S')}] 字幕采集任务已中止")
             else:
@@ -672,7 +695,14 @@ class SubtitleCollectionOrchestrator:
                 "errorType": classify_exception(exc),
                 "error": str(exc),
             }
-            self.storage and self.storage.finish_task_run(run_id, "failed", result)
+            if run_id:
+                await self._persist_storage(
+                    "任务结果",
+                    "finish_task_run",
+                    run_id,
+                    "failed",
+                    result,
+                )
             raise
         finally:
             for provider in providers:

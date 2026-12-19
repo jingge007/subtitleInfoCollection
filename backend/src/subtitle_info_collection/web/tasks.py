@@ -144,6 +144,7 @@ class TaskContext:
     async def request_verification(self, request: Any) -> VerificationResult:
         with self._lock:
             self._verification_id += 1
+            verification_id = self._verification_id
             payload = {
                 "provider": request.provider,
                 "providerSubtitleId": request.provider_subtitle_id,
@@ -164,25 +165,36 @@ class TaskContext:
             self._play_captcha_sound()
         self.append_log(f"[验证码] {request.provider} 需要人工校验")
 
-        deadline = time.monotonic() + 300
-        while time.monotonic() < deadline:
-            if self.status in {"aborting", "aborted"}:
-                self.clear_verification()
-                return VerificationResult(code="")
-            if self._verification_event.is_set():
+        try:
+            deadline = time.monotonic() + 300
+            while time.monotonic() < deadline:
                 with self._lock:
-                    code = self._verification_code
-                    refresh = self._verification_refresh
-                    self._verification_payload = None
-                    self._verification_event.clear()
-                if refresh:
-                    return VerificationResult(refresh=True)
-                return VerificationResult(code=code)
-            await asyncio.sleep(0.5)
+                    aborting = self.status in {"aborting", "aborted"}
+                if aborting:
+                    return VerificationResult(code="")
+                if self._verification_event.is_set():
+                    with self._lock:
+                        code = self._verification_code
+                        refresh = self._verification_refresh
+                        self._verification_payload = None
+                        self._verification_event.clear()
+                    if refresh:
+                        return VerificationResult(refresh=True)
+                    return VerificationResult(code=code)
+                await asyncio.sleep(0.5)
 
-        self.clear_verification()
-        self.append_log("[验证码] 等待超时，已跳过当前验证码")
-        return VerificationResult(code="")
+            self.append_log("[验证码] 等待超时，已跳过当前验证码")
+            return VerificationResult(code="")
+        finally:
+            self._clear_verification_if_current(verification_id)
+
+    # 仅清理当前验证码请求，避免旧协程取消时误清后续请求
+    def _clear_verification_if_current(self, verification_id: int) -> None:
+        with self._lock:
+            if self._verification_id != verification_id:
+                return
+            self._verification_payload = None
+            self._verification_event.set()
 
     # 播放系统提示音，失败不影响验证码流程
     def _play_captcha_sound(self) -> None:
