@@ -62,12 +62,8 @@ collect_package("playwright", skip_browsers=True)
 
 for package in (
     "httpx",
-    "tenacity",
-    "aiolimiter",
     "charset_normalizer",
-    "pysubs2",
     "dotenv",
-    "keyring",
     "bs4",
     "py7zr",
     "Cryptodome",
