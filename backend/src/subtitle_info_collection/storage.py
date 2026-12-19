@@ -10,6 +10,41 @@ from .models import MovieInfo, SubtitleCandidate, now_iso
 
 DB_STATUSES = {"completed", "partial", "failed", "aborted", "running"}
 
+_MOVIE_UPSERT_SQL = """
+insert into movies (
+    movie_id, tmdb_id, title, original_title, title_zh, year, rating,
+    vote_count, release_date, raw_json, updated_at
+)
+values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+on conflict(movie_id) do update set
+    tmdb_id = excluded.tmdb_id,
+    title = excluded.title,
+    original_title = excluded.original_title,
+    title_zh = excluded.title_zh,
+    year = excluded.year,
+    rating = excluded.rating,
+    vote_count = excluded.vote_count,
+    release_date = excluded.release_date,
+    raw_json = excluded.raw_json,
+    updated_at = excluded.updated_at
+"""
+
+_CANDIDATE_UPSERT_SQL = """
+insert into subtitle_candidates (
+    provider, provider_subtitle_id, movie_id, subtitle_title, subtitle_format,
+    language_type, download_count, total_score, raw_json, updated_at
+)
+values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+on conflict(provider, provider_subtitle_id, movie_id) do update set
+    subtitle_title = excluded.subtitle_title,
+    subtitle_format = excluded.subtitle_format,
+    language_type = excluded.language_type,
+    download_count = excluded.download_count,
+    total_score = excluded.total_score,
+    raw_json = excluded.raw_json,
+    updated_at = excluded.updated_at
+"""
+
 
 # 转义 LIKE 通配符，避免用户关键字被当作模式
 def _escape_like(value: str) -> str:
@@ -234,70 +269,72 @@ class AppStorage:
         with closing(self._connect()) as connection, connection:
             connection.execute(f"delete from task_runs where id in ({placeholders})", ids)
 
-    def save_movie(self, movie: MovieInfo) -> None:
+    # 把上次异常退出遗留的运行中记录标记为已中止
+    def recover_interrupted_runs(self) -> int:
+        result = json.dumps(
+            {"error": "应用异常退出，任务未正常结束"},
+            ensure_ascii=False,
+        )
         with closing(self._connect()) as connection, connection:
-            connection.execute(
+            cursor = connection.execute(
                 """
-                insert into movies (
-                    movie_id, tmdb_id, title, original_title, title_zh, year, rating,
-                    vote_count, release_date, raw_json, updated_at
-                )
-                values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                on conflict(movie_id) do update set
-                    tmdb_id = excluded.tmdb_id,
-                    title = excluded.title,
-                    original_title = excluded.original_title,
-                    title_zh = excluded.title_zh,
-                    year = excluded.year,
-                    rating = excluded.rating,
-                    vote_count = excluded.vote_count,
-                    release_date = excluded.release_date,
-                    raw_json = excluded.raw_json,
-                    updated_at = excluded.updated_at
+                update task_runs
+                set finished_at = ?, status = 'aborted', result_json = ?
+                where status = 'running' and finished_at is null
                 """,
-                (
-                    movie.movie_id,
-                    movie.tmdb_id,
-                    movie.title,
-                    movie.original_title,
-                    movie.title_zh,
-                    movie.year,
-                    movie.rating,
-                    movie.vote_count,
-                    movie.release_date,
-                    json.dumps(movie.raw, ensure_ascii=False),
-                    now_iso(),
-                ),
+                (now_iso(), result),
             )
+            return int(cursor.rowcount or 0)
+
+    # 批量保存电影信息，单事务提交减少连接与写入次数
+    def save_movies(self, movies: list[MovieInfo]) -> None:
+        if not movies:
+            return
+        updated_at = now_iso()
+        rows = [
+            (
+                movie.movie_id,
+                movie.tmdb_id,
+                movie.title,
+                movie.original_title,
+                movie.title_zh,
+                movie.year,
+                movie.rating,
+                movie.vote_count,
+                movie.release_date,
+                json.dumps(movie.raw, ensure_ascii=False),
+                updated_at,
+            )
+            for movie in movies
+        ]
+        with closing(self._connect()) as connection, connection:
+            connection.executemany(_MOVIE_UPSERT_SQL, rows)
+
+    def save_movie(self, movie: MovieInfo) -> None:
+        self.save_movies([movie])
+
+    # 批量保存字幕候选，单事务提交减少连接与写入次数
+    def save_candidates(self, candidates: list[SubtitleCandidate]) -> None:
+        if not candidates:
+            return
+        updated_at = now_iso()
+        rows = [
+            (
+                candidate.provider,
+                candidate.provider_subtitle_id,
+                candidate.movie_id,
+                candidate.subtitle_title,
+                candidate.subtitle_format,
+                candidate.language_type,
+                candidate.download_count,
+                candidate.total_score,
+                json.dumps(candidate.to_export_dict(), ensure_ascii=False),
+                updated_at,
+            )
+            for candidate in candidates
+        ]
+        with closing(self._connect()) as connection, connection:
+            connection.executemany(_CANDIDATE_UPSERT_SQL, rows)
 
     def save_candidate(self, candidate: SubtitleCandidate) -> None:
-        with closing(self._connect()) as connection, connection:
-            connection.execute(
-                """
-                insert into subtitle_candidates (
-                    provider, provider_subtitle_id, movie_id, subtitle_title, subtitle_format,
-                    language_type, download_count, total_score, raw_json, updated_at
-                )
-                values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                on conflict(provider, provider_subtitle_id, movie_id) do update set
-                    subtitle_title = excluded.subtitle_title,
-                    subtitle_format = excluded.subtitle_format,
-                    language_type = excluded.language_type,
-                    download_count = excluded.download_count,
-                    total_score = excluded.total_score,
-                    raw_json = excluded.raw_json,
-                    updated_at = excluded.updated_at
-                """,
-                (
-                    candidate.provider,
-                    candidate.provider_subtitle_id,
-                    candidate.movie_id,
-                    candidate.subtitle_title,
-                    candidate.subtitle_format,
-                    candidate.language_type,
-                    candidate.download_count,
-                    candidate.total_score,
-                    json.dumps(candidate.to_export_dict(), ensure_ascii=False),
-                    now_iso(),
-                ),
-            )
+        self.save_candidates([candidate])

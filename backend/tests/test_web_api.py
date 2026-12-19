@@ -139,6 +139,21 @@ def test_history_maintenance_rejects_active_tasks(app):
         app.history_reset()
     with pytest.raises(RuntimeError, match="任务运行中"):
         app.shell_delete_outputs()
+    with pytest.raises(RuntimeError, match="任务运行中"):
+        app.config_save({"TMDB_TOKEN": "test-token"})
+
+
+def test_app_recovers_interrupted_runs(app):
+    storage = app._storage()
+    running_id = storage.create_task_run(2026, 10)
+    completed_id = storage.create_task_run(2026, 10)
+    storage.finish_task_run(completed_id, "completed", {})
+
+    app._recover_interrupted_runs()
+
+    rows = {row["id"]: row for row in storage.list_task_runs()}
+    assert rows[running_id]["status"] == "aborted"
+    assert rows[completed_id]["status"] == "completed"
 
 
 def test_window_topmost_toggle(app):

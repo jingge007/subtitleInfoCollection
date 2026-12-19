@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import asyncio
+import sqlite3
+import threading
 from pathlib import Path
 
 import pytest
@@ -300,6 +302,84 @@ async def test_partial_status_written_when_some_movies_fail(
     assert result["runStatus"] == "completed"
     assert result["failedCount"] == 2
     assert storage.list_task_runs()[0]["status"] == "partial"
+
+
+class RecordingStorage:
+    def __init__(self, inner: AppStorage) -> None:
+        self.inner = inner
+        self.threads: list[int] = []
+
+    def _record(self) -> None:
+        self.threads.append(threading.get_ident())
+
+    def create_task_run(self, year: int, limit: int) -> int:
+        self._record()
+        return self.inner.create_task_run(year, limit)
+
+    def save_movies(self, movies) -> None:
+        self._record()
+        self.inner.save_movies(movies)
+
+    def save_candidates(self, candidates) -> None:
+        self._record()
+        self.inner.save_candidates(candidates)
+
+    def finish_task_run(self, run_id: int, status: str, result: dict) -> None:
+        self._record()
+        self.inner.finish_task_run(run_id, status, result)
+
+
+@pytest.mark.asyncio
+async def test_storage_writes_run_off_event_loop_thread(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    movies = [_movie("MovieA")]
+    provider = ControllableProvider()
+    _patch_orch(monkeypatch, movies, provider)
+    storage = RecordingStorage(AppStorage(tmp_path / "app.sqlite3"))
+    main_thread = threading.get_ident()
+
+    result = await SubtitleCollectionOrchestrator(storage=storage).run(
+        _config(tmp_path, limit=1)
+    )
+
+    assert result["downloadCount"] == 1
+    assert storage.threads
+    assert all(thread_id != main_thread for thread_id in storage.threads)
+
+
+@pytest.mark.asyncio
+async def test_storage_failure_does_not_abort_collection(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    movies = [_movie("MovieA")]
+    provider = ControllableProvider()
+    _patch_orch(monkeypatch, movies, provider)
+
+    class FailingStorage:
+        def create_task_run(self, year: int, limit: int) -> int:
+            raise sqlite3.OperationalError("database is locked")
+
+        def save_movies(self, movies) -> None:
+            raise sqlite3.OperationalError("database is locked")
+
+        def save_candidates(self, candidates) -> None:
+            raise sqlite3.OperationalError("database is locked")
+
+        def finish_task_run(self, run_id: int, status: str, result: dict) -> None:
+            raise sqlite3.OperationalError("database is locked")
+
+    logs: list[str] = []
+    result = await SubtitleCollectionOrchestrator(
+        storage=FailingStorage(),
+        log=logs.append,
+    ).run(_config(tmp_path, limit=1))
+
+    assert result["runStatus"] == "completed"
+    assert result["downloadCount"] == 1
+    assert any("创建任务记录失败" in line for line in logs)
+    assert any("保存电影列表失败" in line for line in logs)
+    assert any("保存字幕候选失败" in line for line in logs)
 
 
 @pytest.mark.asyncio

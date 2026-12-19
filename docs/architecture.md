@@ -105,6 +105,10 @@ logs nextLogCursor verification startedAt finishedAt
 
 窗口置顶由 `AppApi.app_set_always_on_top` 调用 pywebview 的 `Window.on_top`，前端使用 `localStorage["ui.alwaysOnTop"]` 记忆状态。
 
+任务运行期间禁止保存配置，避免运行中的任务继续写入旧数据目录，而界面已经切换到新数据库；校验失败时返回与历史重置一致的中文提示。
+
+历史写入通过线程池执行，电影与字幕候选按批次单事务保存；历史库写入失败只记录日志，不中断字幕采集。应用启动时会把上次异常退出遗留的 `running` 记录恢复为 `aborted`。
+
 ## 任务状态机
 
 采集：
