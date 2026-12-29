@@ -88,6 +88,24 @@ Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,你好\\NHello
     assert entries[0].en_content == "Hello"
 
 
+# “出发”的 UTF-8 字节也能按 GB18030 解为三个汉字，解析后应保留原台词。
+def test_decode_utf8_preserves_bilingual_dialogue():
+    content = "1\r\n00:00:01,000 --> 00:00:02,000\r\n出发\r\nLet's go!\r\n"
+    for encoding in ("utf-8", "utf-8-sig"):
+        decoded = decode_subtitle_bytes(content.encode(encoding))
+        assert decoded.content == content.replace("\r\n", "\n")
+        entries = parse_subtitle_text(decoded.content, "srt", "movie-1")
+        assert entries[0].zh_content == "出发"
+        assert entries[0].en_content == "Let's go!"
+
+
+# 纯英文 UTF-16 字幕即使能按 UTF-8 解码，也要根据空字节识别端序。
+def test_decode_utf16_without_bom_preserves_english_dialogue():
+    content = "1\n00:00:01,000 --> 00:00:02,000\nHello\n"
+    for encoding in ("utf-16le", "utf-16be"):
+        assert decode_subtitle_bytes(content.encode(encoding)).content == content
+
+
 def test_decode_gb18030_subtitle():
     data = "1\n00:00:01,000 --> 00:00:02,000\n你好\nHello\n".encode("gb18030")
     decoded = decode_subtitle_bytes(data)

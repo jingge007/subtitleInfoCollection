@@ -454,6 +454,7 @@ def _score_decoded_text(content: str) -> float:
     )
 
 
+# 优先保留可正常解码的 UTF-8 字幕，再为其他编码选择最合适的候选。
 def decode_subtitle_bytes(data: bytes) -> DecodedSubtitle:
     preferred: list[str] = []
     if _has_bom(data, b"\xef\xbb\xbf"):
@@ -475,14 +476,16 @@ def decode_subtitle_bytes(data: bytes) -> DecodedSubtitle:
         content = _decode_with(data, encoding)
         if not content:
             continue
-        candidates.append(
-            DecodedSubtitle(
-                encoding=encoding,
-                content=content.replace("\r\n", "\n").replace("\r", "\n"),
-                score=_score_decoded_text(content),
-                replacement_count=len(REPLACEMENT_RE.findall(content)),
-            )
+        candidate = DecodedSubtitle(
+            encoding=encoding,
+            content=content.replace("\r\n", "\n").replace("\r", "\n"),
+            score=_score_decoded_text(content),
+            replacement_count=len(REPLACEMENT_RE.findall(content)),
         )
+        # UTF-8 误读成 GB18030 时可能得到更多汉字，不能仅凭字数让乱码胜出。
+        if encoding == "utf-8-sig" and not candidate.replacement_count and "\x00" not in content:
+            return candidate
+        candidates.append(candidate)
 
     if candidates:
         return sorted(candidates, key=lambda item: item.score, reverse=True)[0]
