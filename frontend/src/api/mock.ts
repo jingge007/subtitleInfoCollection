@@ -93,7 +93,7 @@ const CONFIG_GROUPS: ConfigGroup[] = [
     label: '本机与打包',
     fields: [
       { key: 'SUBTITLE_COLLECTION_DATA_DIR', label: '数据目录', group: 'local', widget: 'path', description: '留空使用用户目录默认路径。', value: '', secret: false },
-      { key: 'SUBTITLE_COLLECTION_PACKAGE_DIST_DIR', label: '打包输出目录', group: 'local', widget: 'path', description: '仅影响打包脚本。', value: '', secret: false },
+      { key: 'SUBTITLE_COLLECTION_PACKAGE_DIST_DIR', label: '打包输出根目录', group: 'local', widget: 'path', description: '其下生成 app 与 releases，仅影响打包脚本。', value: '', secret: false },
     ],
   },
 ]

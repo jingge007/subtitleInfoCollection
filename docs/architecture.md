@@ -178,11 +178,11 @@ RAR 解压依赖 7-Zip。首次需要时惰性准备，不在模块导入阶段�
 ## 打包结构
 
 ```text
-dist/
-  字幕采集工具/                便携目录
+<输出根目录>/
+  app/                         普通构建主程序；-Pack 后为便携目录
     .portable                  便携解压版标记（-Pack 时才有）
     Update.exe                 Velopack 更新器（-Pack 时才有）
-    字幕采集工具.exe             Velopack 启动器（-Pack 时才有）
+    字幕采集工具.exe             主程序；-Pack 后为 Velopack 启动器
     current/                   实际程序目录（-Pack 时才有）
       字幕采集工具.exe
       sq.version               Velopack 应用清单
@@ -192,9 +192,11 @@ dist/
         .env.example           配置模板
         webview/               pywebview + WebView2 DLL
         playwright/            Playwright driver + 无头浏览器
-  releases/                  Velopack 资产
+  releases/                    Velopack 资产
 ```
 
-不带 `-Pack` 时便携目录只有 PyInstaller onedir 原始产物，没有 `sq.version`，因此不具备自更新能力。
+输出根目录默认是 `dist`，可由本机 `.env` 的 `SUBTITLE_COLLECTION_PACKAGE_DIST_DIR` 或命令行
+`-OutputRoot` 指定。不带 `-Pack` 时 `app` 只有 PyInstaller onedir 原始产物，没有
+`sq.version`，因此不具备自更新能力。
 
 PyInstaller spec 明确不打包真实 `.env`；构建脚本会再次检查产物并扫描疑似密钥。
