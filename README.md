@@ -147,7 +147,22 @@ cd ..
 .\scripts\build_windows.ps1
 ```
 
-输出：`dist\字幕采集工具\字幕采集工具.exe`。
+输出根目录默认是 `dist`，可在本机 `.env` 中设置
+`SUBTITLE_COLLECTION_PACKAGE_DIST_DIR`，也可通过 `-OutputRoot` 临时覆盖。根目录下固定生成：
+
+```text
+<输出根目录>\
+  app\        普通构建的主程序；-Pack 后为 Velopack 便携结构
+  releases\   仅 -Pack 生成的 Velopack 发布资产
+```
+
+普通构建输出：`<输出根目录>\app\字幕采集工具.exe`。
+
+只检查最终路径而不执行构建：
+
+```powershell
+.\scripts\build_windows.ps1 -ResolveOnly
+```
 
 生成 Velopack 发布资产，并把便携目录替换为可自更新的 Velopack 便携结构：
 
@@ -155,7 +170,7 @@ cd ..
 .\scripts\build_windows.ps1 -Pack
 ```
 
-输出目录 `dist\releases`，包含：
+发布目录 `<输出根目录>\releases` 包含：
 
 - `releases.win.json`
 - `SubtitleInfoCollection-<version>-full.nupkg`
@@ -201,7 +216,7 @@ https://github.com/jingge007/subtitleInfoCollection
 2. 更新 `CHANGELOG.md`；
 3. 执行 `.\scripts\build_windows.ps1 -Pack`；
 4. 创建与版本一致的 tag（例如 `v0.2.3`）；
-5. 把 `dist\releases` 中全部资产上传到该 Release；
+5. 把 `<输出根目录>\releases` 中全部资产上传到该 Release；
 6. 确认 `releases.win.json` 可匿名访问。
 
 注意：

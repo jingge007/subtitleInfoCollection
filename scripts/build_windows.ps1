@@ -1,6 +1,8 @@
 ﻿param(
   [string]$Python = "python",
+  [string]$OutputRoot = "",
   [switch]$Pack,
+  [switch]$ResolveOnly,
   [string]$PackVersion = "",
   [string]$Channel = "win",
   [string]$VpkVersion = "1.2.161",
@@ -17,9 +19,6 @@ $Frontend = Join-Path $Root "frontend"
 $AppName = "字幕采集工具"
 $PackId = "SubtitleInfoCollection"
 $VenvPython = Join-Path $Root ".venv\Scripts\python.exe"
-$DistRoot = Join-Path $Root "dist"
-$PackagePath = Join-Path $DistRoot $AppName
-$ReleasePath = Join-Path $DistRoot "releases"
 $WorkPath = Join-Path $Root "build\pyinstaller"
 $ToolsDir = Join-Path $PSScriptRoot "tools"
 $SpecPath = Join-Path $Backend "$AppName.spec"
@@ -52,25 +51,86 @@ function Get-EnvValue {
   return $raw
 }
 
-$configuredDistPath = Get-EnvValue (Join-Path $Root ".env") "SUBTITLE_COLLECTION_PACKAGE_DIST_DIR"
-if (![string]::IsNullOrWhiteSpace($configuredDistPath)) {
-  if ([System.IO.Path]::IsPathRooted($configuredDistPath)) {
-    $customDist = [System.IO.Path]::GetFullPath($configuredDistPath)
-  } else {
-    $customDist = [System.IO.Path]::GetFullPath((Join-Path $Root $configuredDistPath))
+# 解析输出根目录，统一相对路径并拒绝磁盘根目录
+function Resolve-OutputRoot {
+  param(
+    [Parameter(Mandatory = $true)][string]$Value,
+    [Parameter(Mandatory = $true)][string]$ProjectRoot
+  )
+
+  $trimmed = $Value.Trim()
+  if ([string]::IsNullOrWhiteSpace($trimmed)) {
+    throw "打包输出根目录不能为空"
   }
-  $customDist = $customDist.TrimEnd(
+  if ([System.IO.Path]::IsPathRooted($trimmed)) {
+    $resolved = [System.IO.Path]::GetFullPath($trimmed)
+  } else {
+    $resolved = [System.IO.Path]::GetFullPath((Join-Path $ProjectRoot $trimmed))
+  }
+  $pathRoot = [System.IO.Path]::GetPathRoot($resolved)
+  $normalized = $resolved.TrimEnd(
     [System.IO.Path]::DirectorySeparatorChar,
     [System.IO.Path]::AltDirectorySeparatorChar
   )
-  if ((Split-Path -Leaf $customDist) -eq $AppName) {
-    $DistRoot = Split-Path -Parent $customDist
-    $PackagePath = $customDist
-  } else {
-    $DistRoot = $customDist
-    $PackagePath = Join-Path $DistRoot $AppName
+  if (
+    ![string]::IsNullOrEmpty($pathRoot) -and
+    $normalized.Equals(
+      $pathRoot.TrimEnd(
+        [System.IO.Path]::DirectorySeparatorChar,
+        [System.IO.Path]::AltDirectorySeparatorChar
+      ),
+      [System.StringComparison]::OrdinalIgnoreCase
+    )
+  ) {
+    throw "打包输出根目录不能是磁盘根目录：$resolved"
   }
-  $ReleasePath = Join-Path $DistRoot "releases"
+  return $normalized
+}
+
+# 解析并返回本次构建使用的全部固定路径
+function Resolve-BuildPaths {
+  param(
+    [string]$Override,
+    [Parameter(Mandatory = $true)][string]$EnvPath,
+    [Parameter(Mandatory = $true)][string]$ProjectRoot
+  )
+
+  if (![string]::IsNullOrWhiteSpace($Override)) {
+    $configuredValue = $Override
+    $source = "命令行参数 -OutputRoot"
+  } else {
+    $configuredValue = Get-EnvValue $EnvPath "SUBTITLE_COLLECTION_PACKAGE_DIST_DIR"
+    if (![string]::IsNullOrWhiteSpace($configuredValue)) {
+      $source = ".env 中的 SUBTITLE_COLLECTION_PACKAGE_DIST_DIR"
+    } else {
+      $configuredValue = Join-Path $ProjectRoot "dist"
+      $source = "默认目录"
+    }
+  }
+
+  $resolvedOutputRoot = Resolve-OutputRoot $configuredValue $ProjectRoot
+  $stagingRoot = Join-Path $resolvedOutputRoot ".staging"
+  return [pscustomobject]@{
+    OutputRoot = $resolvedOutputRoot
+    PackagePath = Join-Path $resolvedOutputRoot "app"
+    ReleasePath = Join-Path $resolvedOutputRoot "releases"
+    StagingRoot = $stagingRoot
+    PyInstallerStagingPath = Join-Path $stagingRoot "pyinstaller"
+    Source = $source
+  }
+}
+
+$BuildPaths = Resolve-BuildPaths `
+  -Override $OutputRoot `
+  -EnvPath (Join-Path $Root ".env") `
+  -ProjectRoot $Root
+
+Write-Host "打包输出根目录：$($BuildPaths.OutputRoot)（来源：$($BuildPaths.Source)）"
+Write-Host "程序目录：$($BuildPaths.PackagePath)"
+Write-Host "发布目录：$($BuildPaths.ReleasePath)"
+
+if ($ResolveOnly) {
+  return
 }
 
 function Invoke-CheckedCommand {
@@ -111,7 +171,7 @@ function Assert-PathUnderDirectory {
     [System.IO.Path]::AltDirectorySeparatorChar
   )
   if (
-    !$candidate.Equals($directory, [System.StringComparison]::OrdinalIgnoreCase) -and
+    $candidate.Equals($directory, [System.StringComparison]::OrdinalIgnoreCase) -or
     !$candidate.StartsWith(
       "$directory$([System.IO.Path]::DirectorySeparatorChar)",
       [System.StringComparison]::OrdinalIgnoreCase
@@ -234,7 +294,9 @@ function Resolve-Vpk {
 function Invoke-VpkPack {
   param(
     [Parameter(Mandatory = $true)][hashtable]$Vpk,
-    [Parameter(Mandatory = $true)][string]$Version
+    [Parameter(Mandatory = $true)][string]$Version,
+    [Parameter(Mandatory = $true)][string]$PackagePath,
+    [Parameter(Mandatory = $true)][string]$ReleasePath
   )
 
   $arguments = @(
@@ -268,7 +330,8 @@ function Install-PortablePackage {
   param(
     [Parameter(Mandatory = $true)][string]$PortableZipPath,
     [Parameter(Mandatory = $true)][string]$PackagePath,
-    [Parameter(Mandatory = $true)][string]$DistRoot
+    [Parameter(Mandatory = $true)][string]$OutputRoot,
+    [Parameter(Mandatory = $true)][string]$StagingRoot
   )
 
   if (!(Test-Path $PortableZipPath)) {
@@ -281,8 +344,8 @@ function Install-PortablePackage {
   }
 
   # 在同一卷内暂存，避免跨盘复制大体积产物
-  $staging = Join-Path $DistRoot "portable-staging"
-  Remove-SafeDirectory $staging $DistRoot
+  $staging = Join-Path $StagingRoot "portable"
+  Remove-SafeDirectory $staging $OutputRoot
   New-Item -ItemType Directory -Path $staging -Force | Out-Null
   try {
     Add-Type -AssemblyName System.IO.Compression.FileSystem
@@ -300,13 +363,13 @@ function Install-PortablePackage {
       }
     }
 
-    Remove-SafeDirectory $PackagePath $DistRoot
+    Remove-SafeDirectory $PackagePath $OutputRoot
     New-Item -ItemType Directory -Path $PackagePath -Force | Out-Null
     Get-ChildItem -LiteralPath $staging -Force | ForEach-Object {
       Move-Item -LiteralPath $_.FullName -Destination $PackagePath -Force
     }
   } finally {
-    Remove-SafeDirectory $staging $DistRoot
+    Remove-SafeDirectory $staging $OutputRoot
   }
 }
 
@@ -356,49 +419,62 @@ if (!$SkipPlaywright) {
 }
 
 if (!$SkipBuild) {
-  Remove-SafeDirectory $PackagePath $DistRoot
-  New-Item -ItemType Directory -Force -Path $DistRoot | Out-Null
-  Invoke-CheckedCommand $VenvPython @(
-    "-m", "PyInstaller",
-    "--clean",
-    "--noconfirm",
-    "--distpath", $DistRoot,
-    "--workpath", $WorkPath,
-    $SpecPath
-  )
-} elseif (!(Test-Path (Join-Path $PackagePath "$AppName.exe"))) {
-  throw "指定了 -SkipBuild，但现有产物不存在：$PackagePath\$AppName.exe"
+  New-Item -ItemType Directory -Force -Path $BuildPaths.OutputRoot | Out-Null
+  Remove-SafeDirectory $BuildPaths.StagingRoot $BuildPaths.OutputRoot
+  try {
+    New-Item -ItemType Directory -Force -Path $BuildPaths.PyInstallerStagingPath | Out-Null
+    Invoke-CheckedCommand $VenvPython @(
+      "-m", "PyInstaller",
+      "--clean",
+      "--noconfirm",
+      "--distpath", $BuildPaths.PyInstallerStagingPath,
+      "--workpath", $WorkPath,
+      $SpecPath
+    )
+
+    $builtPackage = Join-Path $BuildPaths.PyInstallerStagingPath $AppName
+    if (!(Test-Path (Join-Path $builtPackage "$AppName.exe"))) {
+      throw "PyInstaller 未生成主程序：$builtPackage\$AppName.exe"
+    }
+
+    Remove-SafeDirectory $BuildPaths.PackagePath $BuildPaths.OutputRoot
+    Move-Item -LiteralPath $builtPackage -Destination $BuildPaths.PackagePath
+  } finally {
+    Remove-SafeDirectory $BuildPaths.StagingRoot $BuildPaths.OutputRoot
+  }
+} elseif (!(Test-Path (Join-Path $BuildPaths.PackagePath "$AppName.exe"))) {
+  throw "指定了 -SkipBuild，但现有产物不存在：$($BuildPaths.PackagePath)\$AppName.exe"
 }
 
-if (!(Test-Path (Join-Path $PackagePath "$AppName.exe"))) {
-  throw "PyInstaller 未生成主程序：$PackagePath\$AppName.exe"
+if (!(Test-Path (Join-Path $BuildPaths.PackagePath "$AppName.exe"))) {
+  throw "PyInstaller 未生成主程序：$($BuildPaths.PackagePath)\$AppName.exe"
 }
-if (!(Test-Path (Join-Path $PackagePath "_internal\webui\index.html"))) {
+if (!(Test-Path (Join-Path $BuildPaths.PackagePath "_internal\webui\index.html"))) {
   throw "产物缺少前端页面：_internal\webui\index.html"
 }
-if (!(Test-Path (Join-Path $PackagePath "_internal\assets\head_logo.ico"))) {
+if (!(Test-Path (Join-Path $BuildPaths.PackagePath "_internal\assets\head_logo.ico"))) {
   throw "产物缺少图标：_internal\assets\head_logo.ico"
 }
 
 if (!$SkipPlaywright) {
-  Copy-PlaywrightBrowsers $playwrightCache $PackagePath
+  Copy-PlaywrightBrowsers $playwrightCache $BuildPaths.PackagePath
 }
 
 Write-Host "清理运行时无关文件..."
-Get-ChildItem -Path $PackagePath -Filter "*.pyi" -Recurse -File -ErrorAction SilentlyContinue |
+Get-ChildItem -Path $BuildPaths.PackagePath -Filter "*.pyi" -Recurse -File -ErrorAction SilentlyContinue |
   Remove-Item -Force
-Get-ChildItem -Path $PackagePath -Filter "__pycache__" -Recurse -Directory -ErrorAction SilentlyContinue |
+Get-ChildItem -Path $BuildPaths.PackagePath -Filter "__pycache__" -Recurse -Directory -ErrorAction SilentlyContinue |
   Remove-Item -Recurse -Force
-Get-ChildItem -Path $PackagePath -Filter "*.dist-info" -Recurse -Directory -ErrorAction SilentlyContinue |
+Get-ChildItem -Path $BuildPaths.PackagePath -Filter "*.dist-info" -Recurse -Directory -ErrorAction SilentlyContinue |
   Remove-Item -Recurse -Force
-Get-ChildItem -Path $PackagePath -Filter "*.egg-info" -Recurse -Directory -ErrorAction SilentlyContinue |
+Get-ChildItem -Path $BuildPaths.PackagePath -Filter "*.egg-info" -Recurse -Directory -ErrorAction SilentlyContinue |
   Remove-Item -Recurse -Force
 
-$playwrightTypes = Join-Path $PackagePath "_internal\playwright\driver\package\types"
+$playwrightTypes = Join-Path $BuildPaths.PackagePath "_internal\playwright\driver\package\types"
 if (Test-Path $playwrightTypes) {
   Remove-Item -LiteralPath $playwrightTypes -Recurse -Force
 }
-$leakedEnv = Get-ChildItem -Path $PackagePath -Recurse -Force -Filter ".env" -ErrorAction SilentlyContinue |
+$leakedEnv = Get-ChildItem -Path $BuildPaths.PackagePath -Recurse -Force -Filter ".env" -ErrorAction SilentlyContinue |
   Select-Object -First 1
 if ($leakedEnv) {
   throw "打包目录中出现真实 .env，已阻止发布：$($leakedEnv.FullName)"
@@ -406,7 +482,7 @@ if ($leakedEnv) {
 
 $secretPattern = "(ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|sk-[A-Za-z0-9]{20,}|AKIA[0-9A-Z]{16}|-----BEGIN (RSA |EC )?PRIVATE KEY-----)"
 $textExtensions = @(".json", ".txt", ".log", ".js", ".py", ".html", ".css", ".md", ".yaml", ".yml")
-$secretHits = Get-ChildItem -Path $PackagePath -Recurse -File -ErrorAction SilentlyContinue |
+$secretHits = Get-ChildItem -Path $BuildPaths.PackagePath -Recurse -File -ErrorAction SilentlyContinue |
   Where-Object {
     $_.Length -lt 2MB -and
     $textExtensions -contains $_.Extension.ToLowerInvariant() -and
@@ -419,34 +495,44 @@ if ($secretHits) {
 }
 
 if (!$Pack) {
-  Write-Host "便携目录打包完成（原始 onedir，不支持自更新）：$PackagePath"
+  Write-Host "便携目录打包完成（原始 onedir，不支持自更新）：$($BuildPaths.PackagePath)"
 }
 
 if ($Pack) {
-  $vpk = Resolve-Vpk
-  Write-Host "使用 vpk 生成 Velopack 发布包（版本 $PackVersion）..."
-  Invoke-VpkPack $vpk $PackVersion
+  try {
+    $vpk = Resolve-Vpk
+    Write-Host "使用 vpk 生成 Velopack 发布包（版本 $PackVersion）..."
+    Invoke-VpkPack `
+      $vpk `
+      $PackVersion `
+      -PackagePath $BuildPaths.PackagePath `
+      -ReleasePath $BuildPaths.ReleasePath
 
-  $requiredAssets = @(
-    "releases.win.json",
-    "$PackId-$PackVersion-full.nupkg",
-    "$PackId-win-Setup.exe",
-    "$PackId-win-Portable.zip"
-  )
-  foreach ($asset in $requiredAssets) {
-    $assetPath = Join-Path $ReleasePath $asset
-    if (!(Test-Path $assetPath)) {
-      throw "缺少发布资产：$assetPath"
+    $requiredAssets = @(
+      "releases.win.json",
+      "$PackId-$PackVersion-full.nupkg",
+      "$PackId-win-Setup.exe",
+      "$PackId-win-Portable.zip"
+    )
+    foreach ($asset in $requiredAssets) {
+      $assetPath = Join-Path $BuildPaths.ReleasePath $asset
+      if (!(Test-Path $assetPath)) {
+        throw "缺少发布资产：$assetPath"
+      }
     }
+
+    Write-Host "展开 Portable 压缩包到便携目录..."
+    Install-PortablePackage `
+      -PortableZipPath (Join-Path $BuildPaths.ReleasePath "$PackId-win-Portable.zip") `
+      -PackagePath $BuildPaths.PackagePath `
+      -OutputRoot $BuildPaths.OutputRoot `
+      -StagingRoot $BuildPaths.StagingRoot
+
+    Write-Host "便携目录打包完成（Velopack 便携版，支持自更新）：$($BuildPaths.PackagePath)"
+    Write-Host "Velopack 发布目录：$($BuildPaths.ReleasePath)"
+    Get-ChildItem -LiteralPath $BuildPaths.ReleasePath |
+      Select-Object Name, Length, LastWriteTime
+  } finally {
+    Remove-SafeDirectory $BuildPaths.StagingRoot $BuildPaths.OutputRoot
   }
-
-  Write-Host "展开 Portable 压缩包到便携目录..."
-  Install-PortablePackage `
-    -PortableZipPath (Join-Path $ReleasePath "$PackId-win-Portable.zip") `
-    -PackagePath $PackagePath `
-    -DistRoot $DistRoot
-
-  Write-Host "便携目录打包完成（Velopack 便携版，支持自更新）：$PackagePath"
-  Write-Host "Velopack 发布目录：$ReleasePath"
-  Get-ChildItem -LiteralPath $ReleasePath | Select-Object Name, Length, LastWriteTime
 }

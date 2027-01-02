@@ -104,20 +104,35 @@ cd ..
 .\scripts\build_windows.ps1 -Pack
 ```
 
+输出根目录默认是项目内 `dist`，可通过本机 `.env` 的
+`SUBTITLE_COLLECTION_PACKAGE_DIST_DIR` 或命令行 `-OutputRoot` 指定。根目录结构固定为：
+
+```text
+<输出根目录>\
+  app\        普通构建的主程序；-Pack 后为 Velopack 便携结构
+  releases\   Velopack 发布资产
+```
+
+`app` 与 `releases` 始终是输出根目录的直接子目录，不再把发布目录放到上一级。
+
 常用参数：
 
 ```powershell
+.\scripts\build_windows.ps1 -ResolveOnly
+.\scripts\build_windows.ps1 -OutputRoot D:\软件\字幕采集工具
 .\scripts\build_windows.ps1 -Pack -PackVersion 0.2.3
 .\scripts\build_windows.ps1 -SkipFrontend
 .\scripts\build_windows.ps1 -SkipPlaywright
 ```
+
+`-ResolveOnly` 只解析并打印输出根目录、程序目录和发布目录，不会创建目录、清理文件或安装依赖。
 
 打包脚本行为：
 
 1. 创建/复用 `.venv`，安装 `backend[dev]`。
 2. `npm ci` + `npm run build`。
 3. 检查 Playwright Chromium，必要时安装。
-4. PyInstaller 按 `backend/字幕采集工具.spec` 生成 onedir。
+4. PyInstaller 按 `backend/字幕采集工具.spec` 生成 onedir，先写入输出根目录内的临时暂存目录，再移动到 `app`。
 5. 复制 Playwright 浏览器到 `_internal` 并精简完整 Chromium。
 6. 删除 `.pyi`、`__pycache__`、`.dist-info` 等运行时无关文件。
 7. 检查产物不含 `.env`，扫描疑似密钥。
@@ -131,7 +146,7 @@ cd ..
 | 不带 `-Pack` | PyInstaller onedir 原始产物（`字幕采集工具.exe` + `_internal`） | 不支持 |
 | 带 `-Pack` | Velopack 便携结构（`.portable` + `Update.exe` + 启动器 + `current\`） | 支持 |
 
-不带 `-Pack` 重新构建时，脚本会先清空便携目录，不会残留上一次的 Velopack 文件。
+不带 `-Pack` 重新构建时会整体替换 `app`，不会残留上一次的 Velopack 文件，也不会影响 `releases`。
 
 Velopack 自更新依赖程序目录下的应用清单 `sq.version`：
 
@@ -168,7 +183,7 @@ https://github.com/jingge007/subtitleInfoCollection
 1. 更新版本号与 `CHANGELOG.md`。
 2. 执行 `.\scripts\build_windows.ps1 -Pack`。
 3. 创建 tag，例如 `v0.2.3`。
-4. 把 `dist\releases` 下全部文件上传到 Release。
+4. 把 `<输出根目录>\releases` 下全部文件上传到 Release。
 5. 确认 `releases.win.json` 可匿名访问。
 
 客户端使用：

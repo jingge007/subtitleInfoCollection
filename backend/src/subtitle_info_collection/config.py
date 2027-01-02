@@ -407,8 +407,9 @@ ENV_FIELD_META: list[EnvFieldMeta] = [
         "字幕输出、解析结果与本地数据库；留空则使用用户目录默认路径。", "data_dir",
     ),
     EnvFieldMeta(
-        "SUBTITLE_COLLECTION_PACKAGE_DIST_DIR", "打包输出目录", CONFIG_GROUP_LOCAL, "path",
-        "仅影响 Windows 打包脚本输出目录，不影响运行数据。", "package_dist_dir",
+        "SUBTITLE_COLLECTION_PACKAGE_DIST_DIR", "打包输出根目录", CONFIG_GROUP_LOCAL, "path",
+        "Windows 打包输出根目录，其下生成 app 与 releases，不影响运行数据。",
+        "package_dist_dir",
     ),
 ]
 
